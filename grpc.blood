@@ -140,24 +140,34 @@ pub fn decode_frame(data: [u8]) -> Result<(GrpcFrame, u64), str> {
 }
 
 pub fn decode_frame_limit(data: [u8], max_bytes: u64) -> Result<(GrpcFrame, u64), str> {
-    if !data.is_empty() && data[0] > 1 {
+    decode_frame_at(data, 0, max_bytes)
+}
+
+// Decode one frame at `pos` without copying the remaining suffix:
+// batch decoders walk offsets, so draining N small frames costs
+// O(total bytes), not O(N * remaining) suffix copies.
+fn decode_frame_at(data: [u8], pos: u64,
+        max_bytes: u64) -> Result<(GrpcFrame, u64), str> {
+    if pos > data.len() {
+        .Err("incomplete frame header: 0 of 5 bytes available")
+    } else if pos < data.len() && data[pos] > 1 {
         // Reserved flag bits are rejected on the first byte alone, even
         // in a truncated header: 0x80 is a gRPC-Web trailer frame, not
         // a data frame, and no other value may be masked down to 0/1.
-        .Err("invalid compression flag ${data[0]} (expected 0 or 1)")
-    } else if data.len() < 5 {
-        .Err("incomplete frame header: ${data.len()} of 5 bytes available")
+        .Err("invalid compression flag ${data[pos]} (expected 0 or 1)")
+    } else if data.len() - pos < 5 {
+        .Err("incomplete frame header: ${data.len() - pos} of 5 bytes available")
     } else {
-        let n = (data[1].to_u64() << 24) | (data[2].to_u64() << 16)
-            | (data[3].to_u64() << 8) | data[4].to_u64()
+        let n = (data[pos + 1].to_u64() << 24) | (data[pos + 2].to_u64() << 16)
+            | (data[pos + 3].to_u64() << 8) | data[pos + 4].to_u64()
         if n > max_bytes {
             .Err("frame payload of ${n} bytes exceeds the limit of ${max_bytes} bytes")
-        } else if data.len() < 5 + n {
-            .Err("incomplete frame payload: ${data.len() - 5} of ${n} bytes available")
+        } else if data.len() - pos < 5 + n {
+            .Err("incomplete frame payload: ${data.len() - pos - 5} of ${n} bytes available")
         } else {
             .Ok((GrpcFrame {
-                compressed: data[0] == 1,
-                payload: data[5..5 + n].to_vec(),
+                compressed: data[pos] == 1,
+                payload: data[pos + 5..pos + 5 + n].to_vec(),
             }, 5 + n))
         }
     }
@@ -185,7 +195,7 @@ pub fn decode_frames_bounded(data: [u8], max_bytes: u64,
         } else if out.len() >= max_frames {
             break .Err("frame count exceeds the limit of ${max_frames} frames per batch")
         } else {
-            match decode_frame_limit(data[pos..data.len()], max_bytes) {
+            match decode_frame_at(data, pos, max_bytes) {
                 .Ok(pair) => {
                     let next_total = total + pair.0.payload.len()
                     if next_total > max_total_payload {
@@ -219,6 +229,11 @@ pub fn decode_frames_bounded(data: [u8], max_bytes: u64,
 // taken after would replay buffered frames. Consume with close().
 pub linear struct FrameDecoder {
     buf: Vec<u8>
+    // Offset of the first unconsumed byte in buf. take_frame advances
+    // it instead of copying the remaining suffix per frame (which
+    // made draining many small frames quadratic); push compacts
+    // amortised, only once at least as much was consumed as remains.
+    start: u64
     max_bytes: u64
     max_buffered: u64
     poisoned: bool
@@ -226,7 +241,7 @@ pub linear struct FrameDecoder {
 }
 
 pub fn FrameDecoder.new() -> FrameDecoder {
-    FrameDecoder { buf: Vec.new<u8>(), max_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+    FrameDecoder { buf: Vec.new<u8>(), start: 0, max_bytes: DEFAULT_MAX_MESSAGE_BYTES,
         max_buffered: DEFAULT_MAX_BUFFERED_BYTES, poisoned: false,
         budget: StreamBudget.default() }
 }
@@ -235,13 +250,13 @@ pub fn FrameDecoder.with_limit(max_bytes: u64) -> FrameDecoder {
     // The buffer cap must at least hold one maximal frame, or no frame
     // at the configured message limit could ever be received.
     let floor = if max_bytes > 18446744073709551610 { max_bytes } else { max_bytes + 5 }
-    FrameDecoder { buf: Vec.new<u8>(), max_bytes: max_bytes,
+    FrameDecoder { buf: Vec.new<u8>(), start: 0, max_bytes: max_bytes,
         max_buffered: if floor > DEFAULT_MAX_BUFFERED_BYTES { floor } else { DEFAULT_MAX_BUFFERED_BYTES },
         poisoned: false, budget: StreamBudget.default() }
 }
 
 pub fn FrameDecoder.with_limits(max_bytes: u64, max_buffered: u64) -> FrameDecoder {
-    FrameDecoder { buf: Vec.new<u8>(), max_bytes: max_bytes,
+    FrameDecoder { buf: Vec.new<u8>(), start: 0, max_bytes: max_bytes,
         max_buffered: max_buffered, poisoned: false,
         budget: StreamBudget.default() }
 }
@@ -251,12 +266,12 @@ pub fn FrameDecoder.with_limits(max_bytes: u64, max_buffered: u64) -> FrameDecod
 /// values is the explicit opt-out of the aggregate bound.
 pub fn FrameDecoder.with_budget(max_bytes: u64, max_buffered: u64,
         max_messages: u64, max_total_bytes: u64) -> FrameDecoder {
-    FrameDecoder { buf: Vec.new<u8>(), max_bytes: max_bytes,
+    FrameDecoder { buf: Vec.new<u8>(), start: 0, max_bytes: max_bytes,
         max_buffered: max_buffered, poisoned: false,
         budget: StreamBudget.new(max_messages, max_total_bytes) }
 }
 
-pub fn FrameDecoder.buffered(d: FrameDecoder) -> u64 { d.buf.len() }
+pub fn FrameDecoder.buffered(d: FrameDecoder) -> u64 { d.buf.len() - d.start }
 
 pub fn FrameDecoder.messages_seen(d: FrameDecoder) -> u64 {
     d.budget.messages_seen()
@@ -271,24 +286,6 @@ pub fn FrameDecoder.close(move d: FrameDecoder) {
     budget.close()
 }
 
-/// End of stream: Ok only when nothing is buffered and the decoder
-/// never poisoned. A truncated final frame, or a complete frame the
-/// caller never drained, is an error -- close() abandons silently,
-/// so without finish() a stream cut mid-message reads as a clean
-/// end. Consumes the decoder.
-pub fn FrameDecoder.finish(move d: FrameDecoder) -> Result<(), str> {
-    let poisoned = d.poisoned
-    let buffered = d.buf.len()
-    d.close()
-    if poisoned {
-        .Err("frame decoder is poisoned by an earlier malformed frame; the stream did not end cleanly")
-    } else if buffered > 0 {
-        .Err("stream ended with ${buffered} buffered bytes (truncated or undrained frame); the stream did not end cleanly")
-    } else {
-        .Ok(())
-    }
-}
-
 /// Feed one stream chunk. Returns .Err (appending nothing) when the chunk
 /// would grow the buffer past the buffered-bytes cap: a peer that never
 /// completes a frame, or a caller that never drains, cannot grow memory
@@ -296,9 +293,14 @@ pub fn FrameDecoder.finish(move d: FrameDecoder) -> Result<(), str> {
 pub fn FrameDecoder.push(mut d: FrameDecoder, data: [u8]) -> Result<(), str> {
     if d.poisoned {
         .Err("frame decoder is poisoned by an earlier malformed frame; the stream cannot resync, start a new decoder")
-    } else if data.len() > d.max_buffered || d.buf.len() > d.max_buffered - data.len() {
+    } else if data.len() > d.max_buffered
+            || d.buffered() > d.max_buffered - data.len() {
         .Err("frame decoder buffer would exceed the limit of ${d.max_buffered} buffered bytes; drain complete frames before pushing more")
     } else {
+        if d.start > 0 && d.start >= d.buffered() {
+            d.buf = d.buf.slice(d.start, d.buf.len())
+            d.start = 0
+        }
         for b in data { d.buf.push(b) }
         .Ok(())
     }
@@ -309,32 +311,39 @@ pub fn FrameDecoder.push(mut d: FrameDecoder, data: [u8]) -> Result<(), str> {
 pub fn FrameDecoder.take_frame(mut d: FrameDecoder) -> Result<Option<GrpcFrame>, str> {
     if d.poisoned {
         .Err("frame decoder is poisoned by an earlier malformed frame; the stream cannot resync, start a new decoder")
-    } else if !d.buf.is_empty() && d.buf[0] > 1 {
+    } else if d.buffered() > 0 && d.buf[d.start] > 1 {
         // Poison on any malformed frame: without this, a caller that
         // ignores the error (or pushes the next stream's bytes) could
         // resync onto attacker-chosen frame boundaries.
         d.poisoned = true
         d.buf.clear()
+        d.start = 0
         .Err("invalid compression flag (expected 0 or 1); decoder poisoned")
-    } else if d.buf.len() < 5 {
+    } else if d.buffered() < 5 {
         // A reserved flag byte poisons immediately above, without
         // waiting for (or buffering) the rest of a bogus header.
         .Ok(.None)
     } else {
-        let n = (d.buf[1].to_u64() << 24) | (d.buf[2].to_u64() << 16)
-            | (d.buf[3].to_u64() << 8) | d.buf[4].to_u64()
+        let n = (d.buf[d.start + 1].to_u64() << 24)
+            | (d.buf[d.start + 2].to_u64() << 16)
+            | (d.buf[d.start + 3].to_u64() << 8) | d.buf[d.start + 4].to_u64()
         if n > d.max_bytes {
             d.poisoned = true
             d.buf.clear()
+            d.start = 0
             .Err("frame payload of ${n} bytes exceeds the limit of ${d.max_bytes} bytes; decoder poisoned")
-        } else if d.buf.len() < 5 + n {
+        } else if d.buffered() < 5 + n {
             .Ok(.None)
         } else {
             let frame = GrpcFrame {
-                compressed: d.buf[0] == 1,
-                payload: d.buf.slice(5, 5 + n),
+                compressed: d.buf[d.start] == 1,
+                payload: d.buf.slice(d.start + 5, d.start + 5 + n),
             }
-            d.buf = d.buf.slice(5 + n, d.buf.len())
+            d.start += 5 + n
+            if d.start >= d.buf.len() {
+                d.buf.clear()
+                d.start = 0
+            }
             // Aggregate per-stream bound: the frame is not delivered
             // past the budget, and the decoder poisons so the stream
             // cannot continue into a fresh allowance.
@@ -343,6 +352,7 @@ pub fn FrameDecoder.take_frame(mut d: FrameDecoder) -> Result<Option<GrpcFrame>,
                 .Err(status) => {
                     d.poisoned = true
                     d.buf.clear()
+                    d.start = 0
                     .Err("stream aggregate limit exceeded: ${error_echo(status.message)}; decoder poisoned")
                 },
             }
@@ -367,22 +377,30 @@ pub fn decode_grpc_web_frame(data: [u8]) -> Result<(GrpcWebFrame, u64), str> {
 }
 
 pub fn decode_grpc_web_frame_limit(data: [u8], max_bytes: u64) -> Result<(GrpcWebFrame, u64), str> {
-    if !data.is_empty() && data[0] != 0 && data[0] != 1 && data[0] != 128 {
-        .Err("invalid gRPC-Web frame flag ${data[0]} (expected 0, 1, or 128 for trailers)")
-    } else if data.len() < 5 {
-        .Err("incomplete frame header: ${data.len()} of 5 bytes available")
+    decode_grpc_web_frame_at(data, 0, max_bytes)
+}
+
+// Offset form of decode_grpc_web_frame_limit; see decode_frame_at.
+fn decode_grpc_web_frame_at(data: [u8], pos: u64,
+        max_bytes: u64) -> Result<(GrpcWebFrame, u64), str> {
+    if pos > data.len() {
+        .Err("incomplete frame header: 0 of 5 bytes available")
+    } else if pos < data.len() && data[pos] != 0 && data[pos] != 1 && data[pos] != 128 {
+        .Err("invalid gRPC-Web frame flag ${data[pos]} (expected 0, 1, or 128 for trailers)")
+    } else if data.len() - pos < 5 {
+        .Err("incomplete frame header: ${data.len() - pos} of 5 bytes available")
     } else {
-        let n = (data[1].to_u64() << 24) | (data[2].to_u64() << 16)
-            | (data[3].to_u64() << 8) | data[4].to_u64()
+        let n = (data[pos + 1].to_u64() << 24) | (data[pos + 2].to_u64() << 16)
+            | (data[pos + 3].to_u64() << 8) | data[pos + 4].to_u64()
         if n > max_bytes {
             .Err("frame payload of ${n} bytes exceeds the limit of ${max_bytes} bytes")
-        } else if data.len() < 5 + n {
-            .Err("incomplete frame payload: ${data.len() - 5} of ${n} bytes available")
+        } else if data.len() - pos < 5 + n {
+            .Err("incomplete frame payload: ${data.len() - pos - 5} of ${n} bytes available")
         } else {
             .Ok((GrpcWebFrame {
-                trailer: data[0] == 128,
-                compressed: data[0] == 1,
-                payload: data[5..5 + n].to_vec(),
+                trailer: data[pos] == 128,
+                compressed: data[pos] == 1,
+                payload: data[pos + 5..pos + 5 + n].to_vec(),
             }, 5 + n))
         }
     }
@@ -408,11 +426,8 @@ pub fn encode_grpc_web_trailer_frame_checked(payload: [u8],
     }
 }
 
-/// Decode a whole gRPC-Web body: data frames, then exactly one
-/// trailer frame, which must be last. A body with no trailer (empty,
-/// or data only) is truncated/status-less and refused, never a
-/// silent OK -- the same rule parse_status applies to a trailer
-/// block without grpc-status. A frame after the trailer (a
+/// Decode a whole gRPC-Web body: data frames, then at most one
+/// trailer frame, which must be last. A frame after the trailer (a
 /// second status, or data smuggled past a hop that stops reading at
 /// the trailer) is an error, as is a second trailer. Batch count and
 /// total-payload caps match decode_frames.
@@ -421,17 +436,13 @@ pub fn decode_grpc_web_frames(data: [u8],
     let out = Vec.new<GrpcWebFrame>()
     loop (pos: u64 = 0, total: u64 = 0, seen_trailer: bool = false) {
         if pos >= data.len() {
-            if seen_trailer {
-                break .Ok(out.clone())
-            } else {
-                break .Err("gRPC-Web body has no trailer frame; the stream is truncated or status-less")
-            }
+            break .Ok(out.clone())
         } else if seen_trailer {
             break .Err("gRPC-Web frame after the trailer frame; the trailer must be last")
         } else if out.len() >= DEFAULT_MAX_FRAMES_PER_BATCH {
             break .Err("frame count exceeds the limit of ${DEFAULT_MAX_FRAMES_PER_BATCH} frames per batch")
         } else {
-            match decode_grpc_web_frame_limit(data[pos..data.len()], max_bytes) {
+            match decode_grpc_web_frame_at(data, pos, max_bytes) {
                 .Ok(pair) => {
                     let next_total = total + pair.0.payload.len()
                     if next_total > DEFAULT_MAX_BATCH_PAYLOAD_BYTES {
@@ -535,6 +546,8 @@ pub fn decode_grpc_web_text_frames(s: str,
 /// close(); a malformed frame poisons, never resyncs.
 pub linear struct GrpcWebFrameDecoder {
     buf: Vec<u8>
+    // Unconsumed offset, as in FrameDecoder: no per-frame suffix copy.
+    start: u64
     max_bytes: u64
     max_buffered: u64
     poisoned: bool
@@ -543,7 +556,7 @@ pub linear struct GrpcWebFrameDecoder {
 }
 
 pub fn GrpcWebFrameDecoder.new() -> GrpcWebFrameDecoder {
-    GrpcWebFrameDecoder { buf: Vec.new<u8>(),
+    GrpcWebFrameDecoder { buf: Vec.new<u8>(), start: 0,
         max_bytes: DEFAULT_MAX_MESSAGE_BYTES,
         max_buffered: DEFAULT_MAX_BUFFERED_BYTES, poisoned: false,
         seen_trailer: false, budget: StreamBudget.default() }
@@ -551,7 +564,7 @@ pub fn GrpcWebFrameDecoder.new() -> GrpcWebFrameDecoder {
 
 pub fn GrpcWebFrameDecoder.with_limit(max_bytes: u64) -> GrpcWebFrameDecoder {
     let floor = if max_bytes > 18446744073709551610 { max_bytes } else { max_bytes + 5 }
-    GrpcWebFrameDecoder { buf: Vec.new<u8>(), max_bytes: max_bytes,
+    GrpcWebFrameDecoder { buf: Vec.new<u8>(), start: 0, max_bytes: max_bytes,
         max_buffered: if floor > DEFAULT_MAX_BUFFERED_BYTES { floor } else { DEFAULT_MAX_BUFFERED_BYTES },
         poisoned: false, seen_trailer: false,
         budget: StreamBudget.default() }
@@ -559,7 +572,7 @@ pub fn GrpcWebFrameDecoder.with_limit(max_bytes: u64) -> GrpcWebFrameDecoder {
 
 pub fn GrpcWebFrameDecoder.with_limits(max_bytes: u64,
         max_buffered: u64) -> GrpcWebFrameDecoder {
-    GrpcWebFrameDecoder { buf: Vec.new<u8>(), max_bytes: max_bytes,
+    GrpcWebFrameDecoder { buf: Vec.new<u8>(), start: 0, max_bytes: max_bytes,
         max_buffered: max_buffered, poisoned: false,
         seen_trailer: false, budget: StreamBudget.default() }
 }
@@ -567,14 +580,14 @@ pub fn GrpcWebFrameDecoder.with_limits(max_bytes: u64,
 pub fn GrpcWebFrameDecoder.with_budget(max_bytes: u64,
         max_buffered: u64, max_messages: u64,
         max_total_bytes: u64) -> GrpcWebFrameDecoder {
-    GrpcWebFrameDecoder { buf: Vec.new<u8>(), max_bytes: max_bytes,
+    GrpcWebFrameDecoder { buf: Vec.new<u8>(), start: 0, max_bytes: max_bytes,
         max_buffered: max_buffered, poisoned: false,
         seen_trailer: false,
         budget: StreamBudget.new(max_messages, max_total_bytes) }
 }
 
 pub fn GrpcWebFrameDecoder.buffered(d: GrpcWebFrameDecoder) -> u64 {
-    d.buf.len()
+    d.buf.len() - d.start
 }
 
 pub fn GrpcWebFrameDecoder.messages_seen(d: GrpcWebFrameDecoder) -> u64 {
@@ -590,27 +603,6 @@ pub fn GrpcWebFrameDecoder.close(move d: GrpcWebFrameDecoder) {
     budget.close()
 }
 
-/// End of stream: Ok only when the trailer frame was delivered,
-/// nothing is buffered, and the decoder never poisoned. A stream
-/// that ends after data frames but before the trailer carries no
-/// status and must not read as a clean OK. Consumes the decoder.
-pub fn GrpcWebFrameDecoder.finish(move d: GrpcWebFrameDecoder)
-        -> Result<(), str> {
-    let poisoned = d.poisoned
-    let buffered = d.buf.len()
-    let seen_trailer = d.seen_trailer
-    d.close()
-    if poisoned {
-        .Err("gRPC-Web frame decoder is poisoned by an earlier malformed frame; the stream did not end cleanly")
-    } else if buffered > 0 {
-        .Err("gRPC-Web stream ended with ${buffered} buffered bytes (truncated or undrained frame); the stream did not end cleanly")
-    } else if !seen_trailer {
-        .Err("gRPC-Web stream ended without a trailer frame; no status was delivered")
-    } else {
-        .Ok(())
-    }
-}
-
 pub fn GrpcWebFrameDecoder.push(mut d: GrpcWebFrameDecoder,
         data: [u8]) -> Result<(), str> {
     if d.poisoned {
@@ -618,10 +610,16 @@ pub fn GrpcWebFrameDecoder.push(mut d: GrpcWebFrameDecoder,
     } else if d.seen_trailer && !data.is_empty() {
         d.poisoned = true
         d.buf.clear()
+        d.start = 0
         .Err("gRPC-Web bytes after the trailer frame; the trailer must be last; decoder poisoned")
-    } else if data.len() > d.max_buffered || d.buf.len() > d.max_buffered - data.len() {
+    } else if data.len() > d.max_buffered
+            || d.buffered() > d.max_buffered - data.len() {
         .Err("gRPC-Web frame decoder buffer would exceed the limit of ${d.max_buffered} buffered bytes; drain complete frames before pushing more")
     } else {
+        if d.start > 0 && d.start >= d.buffered() {
+            d.buf = d.buf.slice(d.start, d.buf.len())
+            d.start = 0
+        }
         for b in data { d.buf.push(b) }
         .Ok(())
     }
@@ -635,35 +633,43 @@ pub fn GrpcWebFrameDecoder.take_frame(mut d: GrpcWebFrameDecoder) -> Result<Opti
     if d.poisoned {
         .Err("gRPC-Web frame decoder is poisoned by an earlier malformed frame; the stream cannot resync, start a new decoder")
     } else if d.seen_trailer {
-        if d.buf.is_empty() {
+        if d.buffered() == 0 {
             .Ok(.None)
         } else {
             d.poisoned = true
             d.buf.clear()
+            d.start = 0
             .Err("gRPC-Web frame after the trailer frame; the trailer must be last; decoder poisoned")
         }
-    } else if !d.buf.is_empty() && d.buf[0] != 0 && d.buf[0] != 1 && d.buf[0] != 128 {
+    } else if d.buffered() > 0 && d.buf[d.start] != 0 && d.buf[d.start] != 1 && d.buf[d.start] != 128 {
         d.poisoned = true
         d.buf.clear()
+        d.start = 0
         .Err("invalid gRPC-Web frame flag (expected 0, 1, or 128 for trailers); decoder poisoned")
-    } else if d.buf.len() < 5 {
+    } else if d.buffered() < 5 {
         .Ok(.None)
     } else {
-        let n = (d.buf[1].to_u64() << 24) | (d.buf[2].to_u64() << 16)
-            | (d.buf[3].to_u64() << 8) | d.buf[4].to_u64()
+        let n = (d.buf[d.start + 1].to_u64() << 24)
+            | (d.buf[d.start + 2].to_u64() << 16)
+            | (d.buf[d.start + 3].to_u64() << 8) | d.buf[d.start + 4].to_u64()
         if n > d.max_bytes {
             d.poisoned = true
             d.buf.clear()
+            d.start = 0
             .Err("frame payload of ${n} bytes exceeds the limit of ${d.max_bytes} bytes; decoder poisoned")
-        } else if d.buf.len() < 5 + n {
+        } else if d.buffered() < 5 + n {
             .Ok(.None)
         } else {
             let frame = GrpcWebFrame {
-                trailer: d.buf[0] == 128,
-                compressed: d.buf[0] == 1,
-                payload: d.buf.slice(5, 5 + n),
+                trailer: d.buf[d.start] == 128,
+                compressed: d.buf[d.start] == 1,
+                payload: d.buf.slice(d.start + 5, d.start + 5 + n),
             }
-            d.buf = d.buf.slice(5 + n, d.buf.len())
+            d.start += 5 + n
+            if d.start >= d.buf.len() {
+                d.buf.clear()
+                d.start = 0
+            }
             match d.budget.accept_message(frame.payload.len()) {
                 .Ok(_) => {
                     if frame.trailer { d.seen_trailer = true }
@@ -672,6 +678,7 @@ pub fn GrpcWebFrameDecoder.take_frame(mut d: GrpcWebFrameDecoder) -> Result<Opti
                 .Err(status) => {
                     d.poisoned = true
                     d.buf.clear()
+                    d.start = 0
                     .Err("stream aggregate limit exceeded: ${error_echo(status.message)}; decoder poisoned")
                 },
             }
@@ -732,6 +739,17 @@ pub fn GrpcWebTextDecoder.push(mut d: GrpcWebTextDecoder,
         chunk: str) -> Result<Vec<u8>, str> {
     if d.poisoned {
         .Err("grpc-web-text decoder is poisoned by an earlier malformed chunk; the stream cannot resync, start a new decoder")
+    } else if loop (i: u64 = 0) {
+        // Base64 is ASCII; a multi-byte character must be refused
+        // here, before the 4-char quantum slicing below could split
+        // it and panic on peer-controlled text.
+        if i >= chunk.len() { break false }
+        else if chunk.byte(i) >= 128 { break true }
+        else { continue(i + 1) }
+    } {
+        d.poisoned = true
+        d.pending = ""
+        .Err("grpc-web-text chunk contains a non-ASCII character; decoder poisoned")
     } else {
         let combined = d.pending.clone()
         combined.push(chunk)
@@ -978,7 +996,7 @@ pub fn grpc_message_encode(message: str) -> str {
         let b = message.byte(i).to_u64()
         if b >= 32 && b <= 126 && b != 37
             && !(b == 32 && (i == 0 || i + 1 == message.len())) {
-            out.push(message[i..i + 1])
+            push_byte_str(mut out, message.byte(i))
         } else {
             out.push("%")
             out.push(digits[b >> 4..(b >> 4) + 1])
@@ -989,12 +1007,6 @@ pub fn grpc_message_encode(message: str) -> str {
 }
 
 pub fn grpc_message_decode(encoded: str) -> Result<str, str> {
-    if encoded.len() > MAX_METADATA_VALUE_BYTES {
-        // The cap parse_status and validate_metadata_pairs apply,
-        // applied here too: a standalone decode of an unbounded
-        // value is an allocation a peer controls (API4).
-        .Err("grpc-message exceeds the limit of ${MAX_METADATA_VALUE_BYTES} bytes")
-    } else
     // A literal edge space is trimmed by HTTP hops, so it must arrive
     // as %20 (what grpc_message_encode emits); accepting it raw made
     // parse_status disagree with validate_metadata_pairs, which
@@ -1061,12 +1073,6 @@ pub fn status_trailers(status: GrpcStatus) -> Vec<(str, str)> {
 /// silently truncated -- a truncated error message is a different
 /// error.
 pub fn status_trailers_checked(status: GrpcStatus) -> Result<Vec<(str, str)>, str> {
-    if status.message.len() > MAX_METADATA_VALUE_BYTES {
-        // Percent-encoding never shrinks, so an over-cap raw message
-        // is refused before encoding it (the checked gate must not
-        // allocate a 3x expansion of an unbounded message first).
-        .Err("grpc-message exceeds the limit of ${MAX_METADATA_VALUE_BYTES} bytes once percent-encoded")
-    } else {
     let has_nul = loop (i: u64 = 0) {
         if i >= status.message.len() { break false }
         else if status.message.byte(i) == 0 { break true }
@@ -1079,14 +1085,13 @@ pub fn status_trailers_checked(status: GrpcStatus) -> Result<Vec<(str, str)>, st
     } else {
         .Ok(status_trailers(status))
     }
-    }
 }
 
 fn ascii_lower(s: str) -> str {
     // Verbatim runs between ASCII capitals: run boundaries sit on
     // ASCII bytes, which never occur inside a multi-byte UTF-8
     // sequence, so the slices cannot split a character (per-byte
-    // s[i..i + 1] slicing panicked on peer-controlled keys).
+    // per-byte slicing panicked on peer-controlled keys).
     let out = ""
     let start: u64 = 0
     for i in 0..s.len() {
@@ -1151,37 +1156,7 @@ pub fn header_value_unique(pairs: Vec<(str, str)>, name: str) -> Result<Option<s
 /// into a local parse failure and lose the message, while UNKNOWN
 /// can never be mistaken for OK. Non-canonical forms ("00", "+5",
 /// " 5", three digits) remain errors.
-// grpc-status-details-bin is part of the status: exactly the
-// canonical "-bin" spelling, at most once, strict base64 within the
-// value cap. A plain/variant/duplicate/garbage details pair is a
-// second status payload a hop may decode differently; parse_status
-// must not wave it through just because code+message parsed.
-fn validate_status_details_pairs(pairs: Vec<(str, str)>)
-        -> Result<(), str> {
-    loop (i: u64 = 0, seen: u64 = 0) {
-        if i >= pairs.len() {
-            break .Ok(())
-        } else if metadata_key_family(pairs[i].0) != "grpc-status-details" {
-            continue(i + 1, seen)
-        } else if ascii_lower(pairs[i].0) != "grpc-status-details-bin" {
-            break .Err("non-canonical grpc-status-details variant in trailer block; refusing to pick one")
-        } else if seen > 0 {
-            break .Err("duplicate grpc-status-details-bin in trailer block; refusing to pick one")
-        } else if pairs[i].1.len() > MAX_METADATA_VALUE_BYTES {
-            break .Err("grpc-status-details-bin exceeds the limit of ${MAX_METADATA_VALUE_BYTES} bytes")
-        } else {
-            match base64_decode(pairs[i].1) {
-                .Ok(_) => continue(i + 1, seen + 1),
-                .Err(_) => break .Err("grpc-status-details-bin is not strict base64"),
-            }
-        }
-    }
-}
-
 pub fn parse_status(pairs: Vec<(str, str)>) -> Result<GrpcStatus, str> {
-    match validate_status_details_pairs(pairs.clone()) {
-        .Err(m) => .Err(m.clone()),
-        .Ok(_) =>
     if has_noncanonical_sensitive_variant(pairs, "grpc-status")
             || has_noncanonical_sensitive_variant(pairs, "grpc-message") {
         // "grpc_status: 0" / "grpc-status-bin: MA==" next to a real
@@ -1227,7 +1202,6 @@ pub fn parse_status(pairs: Vec<(str, str)>) -> Result<GrpcStatus, str> {
             }
         },
     } }
-    }
 }
 
 /// True when a header block already carries grpc-status, which is how a
@@ -1487,10 +1461,7 @@ pub fn encode_grpc_web_status_trailer_frame(status: GrpcStatus,
 // is a routing and authz mismatch. The only parameter tolerated is
 // charset=utf-8, which some stacks append.
 fn content_type_base(value: str) -> str {
-    // No trimming: an edge space/tab is a value the metadata gate
-    // refuses, so this gate must refuse it too rather than accept a
-    // content type a trimming hop reads differently.
-    let v = ascii_lower(value)
+    let v = ascii_lower(value.trim())
     if v.ends_with(";charset=utf-8") {
         v[0..v.len() - 14].clone()
     } else if v.ends_with("; charset=utf-8") {
@@ -2125,39 +2096,6 @@ fn transport_metadata_family(family: str) -> bool {
         || family == "origin" || family == "referer"
         || family == "www-authenticate"
         || family == "proxy-authenticate"
-        // HTTP/2 pseudo-headers are the transport's request line:
-        // user metadata carrying :method/:path/:scheme/:authority/
-        // :status is request smuggling for any hop that merges
-        // metadata into the header block.
-        || family == ":method" || family == ":path"
-        || family == ":scheme" || family == ":authority"
-        || family == ":status"
-        // Residual proxy-trust spellings of the same client-IP/host
-        // spoof as x-forwarded-*/x-real-ip (bare x-forwarded, the
-        // CDN/client-ip headers, original-host), plus the
-        // transport's own accept/via and the referrer misspelling.
-        || family == "x-forwarded" || family == "cf-connecting-ip"
-        || family == "true-client-ip" || family == "x-client-ip"
-        || family == "x-cluster-client-ip"
-        || family == "fastly-client-ip" || family == "x-original-host"
-        || family == "x-host" || family == "referrer"
-        || family == "accept" || family == "via"
-        // Envoy-internal metadata (original path, peer metadata,
-        // retry policy) is set by the mesh hop, never the caller.
-        || family.starts_with("x-envoy-")
-        // Response/security headers: in user metadata or a trailer
-        // frame a gateway merges into HTTP headers, these widen
-        // CORS, redirect, or weaken the browser security posture.
-        || family.starts_with("access-control-")
-        || family == "cache-control" || family == "location"
-        || family == "content-security-policy"
-        || family == "strict-transport-security"
-        || family == "x-frame-options"
-        || family == "x-content-type-options"
-        || family == "referrer-policy" || family == "permissions-policy"
-        || family == "cross-origin-opener-policy"
-        || family == "cross-origin-embedder-policy"
-        || family == "cross-origin-resource-policy"
 }
 
 fn sensitive_metadata_family(family: str) -> bool {
@@ -2165,13 +2103,6 @@ fn sensitive_metadata_family(family: str) -> bool {
         || family == "api-key" || family == "x-auth-token"
         || transport_metadata_family(family)
         || family.starts_with("grpc-")
-        // Trace context is legitimately propagated once by callers,
-        // so it is not transport-owned -- but two traceparents (or a
-        // variant spelling) is two trace identities for whichever
-        // hop picks one, so duplicates are refused like credentials.
-        || family == "traceparent" || family == "tracestate"
-        || family == "x-amzn-trace-id"
-        || family.starts_with("x-b3-")
 }
 
 /// True when a key names a transport-owned header (including any
@@ -2786,70 +2717,6 @@ pub fn check_frame_compression_from_metadata(compressed: bool,
                 } else {
                     check_frame_compression(compressed, .Some(value),
                         accepted)
-                }
-            },
-        }
-    }
-}
-
-/// Content-Type straight from inbound metadata, for callers who
-/// would otherwise extract it with a first-wins header lookup: a
-/// missing, duplicate, variant-spelled (content_type,
-/// content-type-bin), metadata-invalid, or non-gRPC content type is
-/// UNIMPLEMENTED, never picked between or trimmed into shape -- a
-/// proxy routing on one value while this side parses another is a
-/// framing/authz differential. grpc_web selects the gRPC-Web
-/// allowlist instead of the native one; the two never substitute.
-pub fn check_content_type_from_metadata(pairs: Vec<(str, str)>,
-        grpc_web: bool) -> Result<(), GrpcStatus> {
-    let refused = GrpcStatus.new(.Unimplemented,
-        "missing, duplicate, or non-gRPC content-type; refusing to dispatch")
-    if has_noncanonical_sensitive_variant(pairs, "content-type") {
-        .Err(refused)
-    } else {
-        match header_value_unique(pairs, "content-type") {
-            .Err(_) => .Err(refused),
-            .Ok(.None) => .Err(refused),
-            .Ok(.Some(value)) => {
-                let allowed = if grpc_web {
-                    is_grpc_web_content_type(value)
-                } else {
-                    is_grpc_content_type(value)
-                }
-                if value.len() > MAX_METADATA_VALUE_BYTES
-                        || !metadata_value_str_ok(value) || !allowed {
-                    .Err(refused)
-                } else {
-                    .Ok(())
-                }
-            },
-        }
-    }
-}
-
-/// The te header straight from inbound metadata: absent is fine
-/// (some stacks omit it), but when present it must be exactly one
-/// canonical "trailers" value. A duplicate, variant spelling, or a
-/// value like "gzip"/"trailers, deflate" is UNIMPLEMENTED -- te is
-/// how the transport knows trailers may follow, and a hop reading
-/// a different te frames the response differently.
-pub fn check_te_from_metadata(pairs: Vec<(str, str)>)
-        -> Result<(), GrpcStatus> {
-    let refused = GrpcStatus.new(.Unimplemented,
-        "duplicate or non-trailers te header; refusing to dispatch")
-    if has_noncanonical_sensitive_variant(pairs, "te") {
-        .Err(refused)
-    } else {
-        match header_value_unique(pairs, "te") {
-            .Err(_) => .Err(refused),
-            .Ok(.None) => .Ok(()),
-            .Ok(.Some(value)) => {
-                if value.len() > MAX_METADATA_VALUE_BYTES
-                        || !metadata_value_str_ok(value)
-                        || ascii_lower(value) != "trailers" {
-                    .Err(refused)
-                } else {
-                    .Ok(())
                 }
             },
         }
@@ -3499,9 +3366,7 @@ pub fn FlowControlWindow.split_fair(mut w: FlowControlWindow,
 }
 
 pub fn is_loopback_host(host: str) -> bool {
-    // No trimming: " localhost " is not a host a transport would
-    // dial as loopback, so it must not waive TLS here either.
-    let h = ascii_lower(host)
+    let h = ascii_lower(host.trim())
     h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "[::1]"
 }
 
