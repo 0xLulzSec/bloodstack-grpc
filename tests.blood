@@ -286,7 +286,7 @@ test "decode rejects malformed messages" {
     assert err_text(decode_fields(bytes_of("00"))) != "OK"
     // unknown wire type 6
     assert err_text(decode_fields(bytes_of("0e"))) != "OK"
-    // proto2 group start
+    // proto2 group start without its end tag (unterminated group)
     assert err_text(decode_fields(bytes_of("0b"))) != "OK"
     // length-delimited overrun: claims 7 bytes, carries 2
     assert err_text(decode_fields(bytes_of("12076162"))) != "OK"
@@ -414,6 +414,7 @@ test "incremental frame decoder handles split chunks" {
         .Ok(.None) => {},
         _ => assert false,
     }
+    d.close()
 }
 
 // ---------- status, trailers, metadata ----------
@@ -487,9 +488,14 @@ test "status trailers round trip" {
     plain.push(("content-type", "application/grpc"))
     assert !is_trailers_only(plain)
     assert err_text(parse_status(plain)) != "OK"
+    // A canonical but unknown code maps to UNKNOWN (reference-client
+    // behaviour), never OK and never a parse failure losing the error.
     let bogus = Vec.new<(str, str)>()
     bogus.push(("grpc-status", "99"))
-    assert err_text(parse_status(bogus)) != "OK"
+    match parse_status(bogus) {
+        .Ok(status) => assert status_number(status.code) == 2,
+        .Err(_) => assert false,
+    }
 }
 
 test "content type and method path" {
@@ -1072,6 +1078,7 @@ test "frame decoder buffer and batch caps" {
         for b in encode_frame(bytes_of(""), false) { flood.push(b) }
     }
     assert err_text(decode_frames(flood)) != "OK"
+    d.close()
 }
 
 test "method path and content type are strict" {
@@ -1200,4 +1207,2141 @@ test "wire field count, packed count, and nesting depth caps" {
         }
     }
     assert stopped_at == DEFAULT_MAX_NESTING_DEPTH + 1
+}
+
+test "negative: unpadded base64 trailing bits are canonical" {
+    // "YR"/"YWJ" would decode to the same bytes as "YQ"/"YWI" if the
+    // omitted padding also omitted the trailing-bit check.
+    assert err_text(base64_decode("YR")) != "OK"
+    assert err_text(base64_decode("YS")) != "OK"
+    assert err_text(base64_decode("YWJ")) != "OK"
+    assert err_text(base64_decode("YQ")) == "OK"
+    assert err_text(base64_decode("YWI")) == "OK"
+}
+
+test "negative: non-ascii metadata values need a -bin key" {
+    assert err_text(decode_metadata_value("x-a", "caf\u{e9}")) != "OK"
+    assert err_text(encode_metadata("x-a", str_bytes("caf\u{e9}"))) != "OK"
+    assert err_text(decode_metadata_value("x-a", "plain-ascii")) == "OK"
+}
+
+test "negative: duplicate content-type te host metadata rejected" {
+    let dupct = Vec.new<(str, str)>()
+    dupct.push(("content-type", "application/grpc"))
+    dupct.push(("content-type", "text/html"))
+    assert err_text(validate_metadata_pairs(dupct)) != "OK"
+    let dupte = Vec.new<(str, str)>()
+    dupte.push(("te", "trailers"))
+    dupte.push(("te", "gzip"))
+    assert err_text(validate_metadata_pairs(dupte)) != "OK"
+    let ok = Vec.new<(str, str)>()
+    ok.push(("content-type", "application/grpc"))
+    ok.push(("x-multi", "a"))
+    ok.push(("x-multi", "b"))
+    assert err_text(validate_metadata_pairs(ok)) == "OK"
+}
+
+test "negative: grpc-message literal controls and nul rejected" {
+    assert err_text(grpc_message_decode("a\nb")) != "OK"
+    assert err_text(grpc_message_decode("a\rb")) != "OK"
+    assert err_text(grpc_message_decode("%00")) != "OK"
+    assert err_text(grpc_message_decode("caf\u{e9}")) != "OK"
+    // Percent-encoded newline is legitimate message content.
+    match grpc_message_decode("a%0Ab") {
+        .Ok(m) => assert m == "a\nb",
+        .Err(_) => assert false,
+    }
+    let big = Vec.new<(str, str)>()
+    big.push(("grpc-status", "2"))
+    big.push(("grpc-message", repeated_str("a", MAX_METADATA_VALUE_BYTES + 1)))
+    assert err_text(parse_status(big)) != "OK"
+}
+
+test "negative: timestamp wire type duplicates and range" {
+    // Field 1 as length-delimited must not silently read as epoch.
+    assert err_text(decode_timestamp(bytes_of("0a0178"))) != "OK"
+    assert err_text(decode_duration(bytes_of("120178"))) != "OK"
+    // Duplicate seconds: protobuf last-wins, like reference parsers.
+    match decode_timestamp(bytes_of("08010802")) {
+        .Ok(pair) => assert pair.0 == 2,
+        .Err(_) => assert false,
+    }
+    let w = Writer.new()
+    w.field_int64(1, 253402300800)
+    assert err_text(decode_timestamp(w.bytes())) != "OK"
+    assert err_text(encode_timestamp_checked(253402300800, 0)) != "OK"
+    assert err_text(encode_timestamp_checked(253402300799, 999999999)) == "OK"
+    assert err_text(encode_timestamp_checked(-62135596800, 0)) == "OK"
+    assert err_text(encode_duration_checked(315576000001, 0)) != "OK"
+    assert err_text(encode_duration_checked(-5, 1)) != "OK"
+}
+
+test "negative: binary metadata encode never exceeds wire cap" {
+    let big = Vec.new<u8>()
+    loop (i: u64 = 0) { if i >= 16384 { break } else { big.push(65); continue(i + 1) } }
+    assert err_text(encode_metadata("x-bin", big)) != "OK"
+    let exact = Vec.new<u8>()
+    loop (i: u64 = 0) { if i >= MAX_BINARY_METADATA_RAW_BYTES { break } else { exact.push(65); continue(i + 1) } }
+    match encode_metadata("x-bin", exact) {
+        .Ok(pair) => assert err_text(decode_metadata_value(pair.0, pair.1)) == "OK",
+        .Err(_) => assert false,
+    }
+}
+
+test "negative: authorize empty method or empty scope never grants" {
+    let scopes = Vec.new<str>()
+    scopes.push("")
+    let p = Principal { subject: "s", scopes: scopes }
+    assert status_err_number(authorize_method(.Some(p.clone()), "", "admin")) == 7
+    assert status_err_number(authorize_method(.Some(p), "/pkg.Svc/M", "admin")) == 7
+}
+
+test "negative: method path length capped" {
+    assert err_text(parse_method_path("/${repeated_str("A", 100000)}/M")) != "OK"
+    assert err_text(method_path_checked("", repeated_str("A", 2000), "M")) != "OK"
+    assert err_text(parse_method_path("/pkg.Svc/Method")) == "OK"
+}
+
+test "negative: bearer token charset is b64token only" {
+    let bad = Vec.new<(str, str)>()
+    bad.push(("authorization", "Bearer caf\u{e9}"))
+    assert status_err_number(bearer_token(bad)) == 16
+    let quoted = Vec.new<(str, str)>()
+    quoted.push(("authorization", "Bearer \"token\""))
+    assert status_err_number(bearer_token(quoted)) == 16
+    let pct = Vec.new<(str, str)>()
+    pct.push(("authorization", "Bearer tok%20en"))
+    assert status_err_number(bearer_token(pct)) == 16
+    let jwt = Vec.new<(str, str)>()
+    jwt.push(("authorization", "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig_-~+/=="))
+    assert status_err_number(bearer_token(jwt)) == 999
+}
+
+test "negative: empty grpc-encoding is never negotiated" {
+    let acc = Vec.new<str>()
+    acc.push("")
+    assert status_err_number(check_frame_compression(true, .Some(""), acc)) == 12
+    let acc2 = Vec.new<str>()
+    acc2.push("gzip")
+    assert status_err_number(check_frame_compression(true, .Some("gzip; q=0"), acc2)) == 12
+    assert status_err_number(check_frame_compression(true, .Some(" GZIP "), acc2)) == 999
+}
+
+test "negative: frame decoder poisons after malformed frame" {
+    let d = FrameDecoder.new()
+    assert err_text(d.push(bytes_of("0200000000"))) == "OK"
+    match d.take_frame() {
+        .Ok(_) => assert false,
+        .Err(_) => assert true,
+    }
+    // No resync onto the next stream's bytes after an error.
+    assert err_text(d.push(bytes_of("0000000000"))) != "OK"
+    match d.take_frame() {
+        .Ok(_) => assert false,
+        .Err(_) => assert true,
+    }
+    let d2 = FrameDecoder.with_limit(4)
+    assert err_text(d2.push(bytes_of("0000000005aabbccddee"))) == "OK"
+    match d2.take_frame() {
+        .Ok(_) => assert false,
+        .Err(_) => assert true,
+    }
+    assert err_text(d2.push(bytes_of("0000000000"))) != "OK"
+    d.close()
+    d2.close()
+}
+
+test "negative: duplicate grpc-timeout metadata is not first-wins" {
+    let pairs = Vec.new<(str, str)>()
+    pairs.push(("grpc-timeout", "1S"))
+    pairs.push(("grpc-timeout", "99999999H"))
+    assert err_text(Deadline.from_metadata(0, pairs, 1000000, DEFAULT_MAX_TIMEOUT_MICROS)) != "OK"
+    let single = Vec.new<(str, str)>()
+    single.push(("grpc-timeout", "99999999H"))
+    match Deadline.from_metadata(0, single, 1000000, DEFAULT_MAX_TIMEOUT_MICROS) {
+        .Ok(d) => assert d.remaining_micros(0) == DEFAULT_MAX_TIMEOUT_MICROS,
+        .Err(_) => assert false,
+    }
+}
+
+test "cancel token and combined call gate" {
+    let t = CancelToken.new()
+    assert !t.is_cancelled()
+    assert status_err_number(t.check()) == 999
+    t.cancel()
+    assert t.is_cancelled()
+    assert status_err_number(t.check()) == 1
+    let deadline = Deadline.from_timeout(0, 1000000, 1000000)
+    assert status_err_number(check_call_active(deadline, t, 0)) == 1
+    let live = CancelToken.new()
+    assert status_err_number(check_call_active(deadline, live, 0)) == 999
+    assert status_err_number(check_call_active(deadline, live, 2000000)) == 4
+    t.close()
+    live.close()
+}
+
+test "negative: decompression cap is cumulative and poisons" {
+    // Each chunk alone is under the cap; together they are a zip bomb.
+    // The cap must trip on the chunk that crosses it, not after the
+    // whole payload has been allocated and measured.
+    let cap = DecompressionCap.absolute_only(10)
+    assert status_err_number(cap.accept_chunk(6)) == 999
+    assert cap.seen() == 6 && cap.remaining() == 4
+    assert status_err_number(cap.accept_chunk(4)) == 999
+    assert cap.remaining() == 0
+    assert status_err_number(cap.accept_chunk(1)) == 8
+    // Poisoned: even an empty chunk is refused for this message.
+    assert status_err_number(cap.accept_chunk(0)) == 8
+    assert cap.seen() == 10
+    // A single overflowing chunk size cannot wrap the running total.
+    let cap2 = DecompressionCap.absolute_only(10)
+    assert status_err_number(cap2.accept_chunk(18446744073709551615)) == 8
+    assert cap2.seen() == 0
+    let def = DecompressionCap.default(100000)
+    assert def.remaining() == DEFAULT_MAX_MESSAGE_BYTES
+    cap.close()
+    cap2.close()
+    def.close()
+}
+
+test "negative: stream budget bounds messages and total bytes" {
+    let budget = StreamBudget.new(2, 10)
+    assert status_err_number(budget.accept_message(6)) == 999
+    assert status_err_number(budget.accept_message(4)) == 999
+    assert budget.messages_seen() == 2 && budget.bytes_seen() == 10
+    // Third message: over the count bound even at zero bytes.
+    assert status_err_number(budget.accept_message(0)) == 8
+    assert status_err_number(budget.accept_message(0)) == 8
+    let bytes = StreamBudget.new(10, 10)
+    assert status_err_number(bytes.accept_message(11)) == 8
+    let huge = StreamBudget.new(10, 10)
+    assert status_err_number(huge.accept_message(18446744073709551615)) == 8
+    assert huge.bytes_seen() == 0
+    let def = StreamBudget.default()
+    assert def.messages_seen() == 0
+    budget.close()
+    bytes.close()
+    huge.close()
+    def.close()
+}
+
+test "negative: reserved frame flags rejected early, grpc-web trailer is distinct" {
+    // Reserved flag bits fail on the first byte, truncated header or not.
+    assert err_text(decode_frame(bytes_of("02"))) != "OK"
+    assert err_text(decode_frame(bytes_of("8000000000"))) != "OK"
+    assert err_text(decode_frame(bytes_of("ff00000000"))) != "OK"
+    let d = FrameDecoder.new()
+    assert err_text(d.push(bytes_of("02"))) == "OK"
+    match d.take_frame() { .Ok(_) => assert false, .Err(_) => assert true }
+    assert err_text(d.push(bytes_of("0000000000"))) != "OK"
+    d.close()
+    // gRPC-Web: 0x80 is the trailer frame, 0x81 is reserved, not masked.
+    match decode_grpc_web_frame(bytes_of("8000000003613a62")) {
+        .Ok(pair) => {
+            assert pair.0.trailer && !pair.0.compressed
+            assert hex_of(pair.0.payload) == "613a62"
+            assert pair.1 == 8
+        },
+        .Err(_) => assert false,
+    }
+    match decode_grpc_web_frame(bytes_of("0100000001aa")) {
+        .Ok(pair) => assert !pair.0.trailer && pair.0.compressed,
+        .Err(_) => assert false,
+    }
+    assert err_text(decode_grpc_web_frame(bytes_of("8100000000"))) != "OK"
+    assert err_text(decode_grpc_web_frame(bytes_of("8200000000"))) != "OK"
+    match encode_grpc_web_trailer_frame_checked(bytes_of("613a62"), 16) {
+        .Ok(frame) => assert hex_of(frame) == "8000000003613a62",
+        .Err(_) => assert false,
+    }
+}
+
+test "negative: metadata key classification is case-insensitive, wire form canonical" {
+    // A case-preserved hop must not spoof protocol or binary keys past
+    // the classification helpers a filter would use.
+    assert is_reserved_metadata_key("Grpc-Status")
+    assert is_reserved_metadata_key("GRPC-TIMEOUT")
+    assert is_binary_metadata_key("AUTH-BIN")
+    assert is_binary_metadata_key("Auth-Bin")
+    assert !is_reserved_metadata_key("x-grpc-status")
+    // But the wire form itself stays canonical lowercase.
+    assert err_text(encode_metadata("X-BIN", bytes_of("00"))) != "OK"
+    assert err_text(decode_metadata_value("X-BIN", "AA==")) != "OK"
+    let spoof = Vec.new<(str, str)>()
+    spoof.push(("Grpc-Status", "0"))
+    assert err_text(validate_user_metadata(spoof)) != "OK"
+    assert err_text(validate_metadata_pairs(spoof)) != "OK"
+}
+
+test "negative: timeout encode rounds up through units, never jumps to the cap" {
+    // 1e14 us needs 9-digit seconds; the answer is minutes, not the
+    // 99999999H wire maximum (~11400 years for a ~3-year budget).
+    assert encode_timeout_micros(100000000000000) == "1666667M"
+    match decode_timeout_micros(encode_timeout_micros(100000000000000)) {
+        .Ok(v) => assert v >= 100000000000000 && v < 100000000000000 + 60000000,
+        .Err(_) => assert false,
+    }
+    // Past 8-digit minutes it rounds to hours, still not the cap.
+    assert encode_timeout_micros(5999999940000001) == "1666667H"
+    assert encode_timeout_micros(18446744073709551615) == "99999999H"
+    // Nanosecond resolution is exact below a microsecond.
+    assert encode_timeout_nanos(500) == "500n"
+    assert encode_timeout_nanos(1500) == "1500n"
+    assert encode_timeout_nanos(100000000) == "100m"
+    assert encode_timeout_nanos(123456789012) == "123457m"
+    // u64-max nanos is ~5.1M hours: representable, no cap jump.
+    assert encode_timeout_nanos(18446744073709551615) == "5124096H"
+    match decode_timeout_nanos_capped(encode_timeout_nanos(123456789012), 1000000000000) {
+        .Ok(v) => assert v >= 123456789012,
+        .Err(_) => assert false,
+    }
+    // Unit case is significant: m is milli, M is minutes, h/s are invalid.
+    match decode_timeout_micros("5m") { .Ok(v) => assert v == 5000, .Err(_) => assert false }
+    match decode_timeout_micros("5M") { .Ok(v) => assert v == 300000000, .Err(_) => assert false }
+    assert err_text(decode_timeout_micros("5h")) != "OK"
+    assert err_text(decode_timeout_micros("5s")) != "OK"
+    // The wire maximum decodes without overflow and is cap-rejected in nanos.
+    match decode_timeout_micros("99999999H") {
+        .Ok(v) => assert v == 359999996400000000,
+        .Err(_) => assert false,
+    }
+    assert err_text(decode_timeout_nanos_capped("99999999H", 18446744073709551615)) != "OK"
+}
+
+test "negative: status mapping exhaustive, unknown and http codes map safely" {
+    let names = Vec.new<str>()
+    names.push("OK")
+    names.push("CANCELLED")
+    names.push("UNKNOWN")
+    names.push("INVALID_ARGUMENT")
+    names.push("DEADLINE_EXCEEDED")
+    names.push("NOT_FOUND")
+    names.push("ALREADY_EXISTS")
+    names.push("PERMISSION_DENIED")
+    names.push("RESOURCE_EXHAUSTED")
+    names.push("FAILED_PRECONDITION")
+    names.push("ABORTED")
+    names.push("OUT_OF_RANGE")
+    names.push("UNIMPLEMENTED")
+    names.push("INTERNAL")
+    names.push("UNAVAILABLE")
+    names.push("DATA_LOSS")
+    names.push("UNAUTHENTICATED")
+    loop (n: u64 = 0) {
+        if n > 16 { break } else {
+            match status_from_number(n) {
+                .Some(code) => {
+                    assert status_number(code) == n
+                    assert status_name(code) == names[n]
+                    match status_from_name(names[n]) {
+                        .Some(back) => assert status_number(back) == n,
+                        .None => assert false,
+                    }
+                },
+                .None => assert false,
+            }
+            continue(n + 1)
+        }
+    }
+    // Names are canonical uppercase only; unknown numbers are UNKNOWN
+    // for interop surfacing, while parse_status remains strict.
+    match status_from_name("ok") { .Some(_) => assert false, .None => {} }
+    assert status_number(status_from_number_or_unknown(17)) == 2
+    assert status_number(status_from_number_or_unknown(999)) == 2
+    assert status_number(status_from_number_or_unknown(5)) == 5
+    // HTTP responses without trailers map per the gRPC table.
+    assert status_number(http_status_to_grpc_status(400)) == 13
+    assert status_number(http_status_to_grpc_status(401)) == 16
+    assert status_number(http_status_to_grpc_status(403)) == 7
+    assert status_number(http_status_to_grpc_status(404)) == 12
+    assert status_number(http_status_to_grpc_status(429)) == 14
+    assert status_number(http_status_to_grpc_status(502)) == 14
+    assert status_number(http_status_to_grpc_status(503)) == 14
+    assert status_number(http_status_to_grpc_status(504)) == 14
+    assert status_number(http_status_to_grpc_status(200)) == 2
+    assert status_number(http_status_to_grpc_status(500)) == 2
+}
+
+test "negative: unknown proto2 groups preserved, mismatched groups rejected" {
+    // field 1 group { field 2 varint 150 } survives byte-for-byte.
+    match decode_fields(bytes_of("0b1096010c")) {
+        .Ok(fields) => {
+            assert fields.len() == 1
+            assert field_number(fields[0]) == 1
+            assert field_wire_type(fields[0]) == WIRE_SGROUP
+            assert hex_of(encode_fields(fields)) == "0b1096010c"
+            assert ok_hex(encode_fields_checked(fields)) == "0b1096010c"
+        },
+        .Err(_) => assert false,
+    }
+    // Nested groups round-trip too.
+    match decode_fields(bytes_of("0b131801140c")) {
+        .Ok(fields) => assert hex_of(encode_fields(fields)) == "0b131801140c",
+        .Err(_) => assert false,
+    }
+    // Mismatched end tag, stray end tag, unterminated group, and a
+    // malformed inner field are all errors, never shortened groups.
+    assert err_text(decode_fields(bytes_of("0b14"))) != "OK"
+    assert err_text(decode_fields(bytes_of("0c"))) != "OK"
+    assert err_text(decode_fields(bytes_of("0b109601"))) != "OK"
+    assert err_text(decode_fields(bytes_of("0b120761620c"))) != "OK"
+    // Inner tags count toward the field cap.
+    assert err_text(decode_fields_limit(bytes_of("0b1096010c"), 2)) != "OK"
+    assert err_text(decode_fields_limit(bytes_of("0b1096010c"), 3)) == "OK"
+    // Group nesting is depth-capped, not a stack overflow.
+    let deep = Vec.new<u8>()
+    loop (i: u64 = 0) { if i >= 101 { break } else { deep.push(11)
+            continue(i + 1) } }
+    loop (i: u64 = 0) { if i >= 101 { break } else { deep.push(12)
+            continue(i + 1) } }
+    assert err_text(decode_fields(deep)) != "OK"
+    // Duplicate unknown fields and order survive; a padded varint is
+    // preserved semantically and re-encoded canonically.
+    match decode_fields(bytes_of("f80701f80702")) {
+        .Ok(fields) => assert hex_of(encode_fields(fields)) == "f80701f80702",
+        .Err(_) => assert false,
+    }
+    match decode_fields(bytes_of("088000")) {
+        .Ok(fields) => assert hex_of(encode_fields(fields)) == "0800",
+        .Err(_) => assert false,
+    }
+}
+
+test "negative: reserved field numbers and hand-built fields cannot reach the wire" {
+    // 19000..19999 is rejected on decode exactly as on encode.
+    let w = Writer.new()
+    w.field_uint64(19000, 1)
+    assert err_text(decode_fields(w.bytes())) != "OK"
+    let w2 = Writer.new()
+    w2.field_uint64(18999, 1)
+    assert err_text(decode_fields(w2.bytes())) == "OK"
+    let w3 = Writer.new()
+    w3.field_uint64(20000, 1)
+    assert err_text(decode_fields(w3.bytes())) == "OK"
+    // Hand-constructed invalid fields fail encode_fields_checked
+    // instead of wrapping, truncating, or emitting malformed groups.
+    let bad0 = Vec.new<Field>()
+    bad0.push(.Varint(0, 1))
+    assert err_text(encode_fields_checked(bad0)) != "OK"
+    let bad_reserved = Vec.new<Field>()
+    bad_reserved.push(.Varint(19000, 1))
+    assert err_text(encode_fields_checked(bad_reserved)) != "OK"
+    let bad_big = Vec.new<Field>()
+    bad_big.push(.Varint(MAX_FIELD_NUMBER + 1, 1))
+    assert err_text(encode_fields_checked(bad_big)) != "OK"
+    let bad_fixed = Vec.new<Field>()
+    bad_fixed.push(.Fixed32(1, 4294967296))
+    assert err_text(encode_fields_checked(bad_fixed)) != "OK"
+    let bad_group = Vec.new<Field>()
+    bad_group.push(.Group(1, bytes_of("0c")))
+    assert err_text(encode_fields_checked(bad_group)) != "OK"
+    let good = Vec.new<Field>()
+    good.push(.Varint(1, 150))
+    good.push(.Fixed32(2, 4294967295))
+    assert ok_hex(encode_fields_checked(good)) == hex_of(encode_fields(good))
+}
+
+test "negative: grpc-web-text chunked padding strict, whitespace and url-safe rejected" {
+    // Known vector: one data frame, payload 08 96 01.
+    assert encode_grpc_web_text(bytes_of("0000000003089601")) == "AAAAAAMIlgE="
+    match decode_grpc_web_text("AAAAAAMIlgE=", 1024) {
+        .Ok(body) => assert hex_of(body) == "0000000003089601",
+        .Err(_) => assert false,
+    }
+    // Chunked flush: each chunk padded independently is legal.
+    match decode_grpc_web_text("YQ==YQ==", 1024) {
+        .Ok(body) => assert hex_of(body) == "6161",
+        .Err(_) => assert false,
+    }
+    match decode_grpc_web_text("YWI=YWI=", 1024) {
+        .Ok(body) => assert hex_of(body) == "61626162",
+        .Err(_) => assert false,
+    }
+    // Unpadded final segment is legal; non-zero trailing bits are not,
+    // in any segment.
+    assert err_text(decode_grpc_web_text("YQ", 1024)) == "OK"
+    assert err_text(decode_grpc_web_text("YR==YR==", 1024)) != "OK"
+    assert err_text(decode_grpc_web_text("YR", 1024)) != "OK"
+    // Padding that does not complete a 4-char quantum, whitespace /
+    // line wrapping, and URL-safe alphabet are all refused, never
+    // skipped or reinterpreted.
+    assert err_text(decode_grpc_web_text("YQ=YQ=", 1024)) != "OK"
+    assert err_text(decode_grpc_web_text("YQ== YQ==", 1024)) != "OK"
+    assert err_text(decode_grpc_web_text("YQ==\nYQ==", 1024)) != "OK"
+    assert err_text(decode_grpc_web_text("YQ--", 1024)) != "OK"
+    assert err_text(decode_grpc_web_text("====", 1024)) != "OK"
+    assert err_text(decode_grpc_web_text("Y", 1024)) != "OK"
+    // Decoded-size cap binds per segment, chunked or not.
+    assert err_text(decode_grpc_web_text("YQ==YQ==", 1)) != "OK"
+    assert err_text(decode_grpc_web_text("YQ==YQ==YQ==YQ==", 3)) != "OK"
+    // Whole body: data frame then trailer frame, trailer last.
+    let body = Vec.new<u8>()
+    for b in encode_frame(bytes_of("089601"), false) { body.push(b) }
+    match encode_grpc_web_status_trailer_frame(GrpcStatus.ok(), 1024) {
+        .Ok(frame) => for b in frame { body.push(b) },
+        .Err(_) => assert false,
+    }
+    match decode_grpc_web_text_frames(encode_grpc_web_text(body), 1024) {
+        .Ok(frames) => {
+            assert frames.len() == 2
+            assert !frames[0].trailer && frames[1].trailer
+            match parse_grpc_web_status(frames[1].payload) {
+                .Ok(status) => assert status_number(status.code) == 0,
+                .Err(_) => assert false,
+            }
+        },
+        .Err(_) => assert false,
+    }
+    // A frame after the trailer, or a second trailer, is smuggling.
+    let after = Vec.new<u8>()
+    match encode_grpc_web_status_trailer_frame(GrpcStatus.ok(), 1024) {
+        .Ok(frame) => for b in frame { after.push(b) },
+        .Err(_) => assert false,
+    }
+    for b in encode_frame(bytes_of("089601"), false) { after.push(b) }
+    assert err_text(decode_grpc_web_frames(after, 1024)) != "OK"
+    let twice = Vec.new<u8>()
+    match encode_grpc_web_status_trailer_frame(GrpcStatus.ok(), 1024) {
+        .Ok(frame) => for b in frame { twice.push(b) },
+        .Err(_) => assert false,
+    }
+    match encode_grpc_web_status_trailer_frame(
+            GrpcStatus.new(.NotFound, "gone"), 1024) {
+        .Ok(frame) => for b in frame { twice.push(b) },
+        .Err(_) => assert false,
+    }
+    assert err_text(decode_grpc_web_frames(twice, 1024)) != "OK"
+}
+
+test "negative: grpc-web trailer payload parsing refuses smuggled lines" {
+    match parse_grpc_web_status(str_bytes("grpc-status: 5\r\ngrpc-message: gone\r\n")) {
+        .Ok(status) => {
+            assert status_number(status.code) == 5
+            assert status.message == "gone"
+        },
+        .Err(_) => assert false,
+    }
+    // No space after the colon is the same pair.
+    match parse_grpc_web_status(str_bytes("grpc-status:0\r\n")) {
+        .Ok(status) => assert status_number(status.code) == 0,
+        .Err(_) => assert false,
+    }
+    // Duplicate status inside one payload: never first- or last-wins.
+    assert err_text(parse_grpc_web_status(
+        str_bytes("grpc-status: 0\r\ngrpc-status: 5\r\n"))) != "OK"
+    assert err_text(parse_grpc_web_status(
+        str_bytes("grpc-status: 5\r\ngrpc-status: 0\r\n"))) != "OK"
+    // Bare LF, bare CR, missing final CRLF, blank line hiding a
+    // second status, obs-fold, and a line with no colon.
+    assert err_text(parse_grpc_web_status(
+        str_bytes("grpc-status: 0\n"))) != "OK"
+    assert err_text(parse_grpc_web_status(
+        str_bytes("grpc-status: 0\rgrpc-message: x\r\n"))) != "OK"
+    assert err_text(parse_grpc_web_status(
+        str_bytes("grpc-status: 0"))) != "OK"
+    assert err_text(parse_grpc_web_status(
+        str_bytes("grpc-status: 0\r\n\r\ngrpc-status: 5\r\n"))) != "OK"
+    assert err_text(parse_grpc_web_status(
+        str_bytes("grpc-status: 0\r\n grpc-message: folded\r\n"))) != "OK"
+    assert err_text(parse_grpc_web_status(
+        str_bytes("grpc-status 0\r\n"))) != "OK"
+    assert err_text(parse_grpc_web_status(str_bytes(""))) != "OK"
+    assert err_text(parse_grpc_web_status(str_bytes("\r\n"))) != "OK"
+    // Uppercase key, extra whitespace around the value, tab, and a
+    // non-canonical status value are refused, not normalised.
+    assert err_text(parse_grpc_web_status(
+        str_bytes("Grpc-Status: 0\r\n"))) != "OK"
+    assert err_text(parse_grpc_web_status(
+        str_bytes("grpc-status:  0\r\n"))) != "OK"
+    assert err_text(parse_grpc_web_status(
+        str_bytes("grpc-status: 0 \r\n"))) != "OK"
+    assert err_text(parse_grpc_web_status(
+        str_bytes("grpc-status:\t0\r\n"))) != "OK"
+    assert err_text(parse_grpc_web_status(
+        str_bytes("grpc-status: 00\r\n"))) != "OK"
+    // Custom metadata survives; duplicate sensitive keys do not.
+    match parse_grpc_web_trailer_payload(
+            str_bytes("x-trace: abc\r\ngrpc-status: 0\r\n")) {
+        .Ok(pairs) => assert pairs.len() == 2,
+        .Err(_) => assert false,
+    }
+    assert err_text(parse_grpc_web_trailer_payload(
+        str_bytes("authorization: a\r\nauthorization: b\r\ngrpc-status: 0\r\n"))) != "OK"
+    // Encoder refuses what the parser would refuse, and round-trips.
+    let bad = Vec.new<(str, str)>()
+    bad.push(("grpc-status", "0"))
+    bad.push(("grpc-status", "5"))
+    assert err_text(encode_grpc_web_trailer_payload(bad)) != "OK"
+    let good = Vec.new<(str, str)>()
+    good.push(("grpc-status", "0"))
+    match encode_grpc_web_trailer_payload(good) {
+        .Ok(payload) => assert hex_of(payload)
+            == "677270632d7374617475733a20300d0a",
+        .Err(_) => assert false,
+    }
+}
+
+test "negative: decompression ratio cap binds below the absolute cap" {
+    // 10 compressed bytes at 100:1 admit 1000, not the 4 MiB default.
+    let cap = DecompressionCap.default_with_ratio(10)
+    assert cap.remaining() == 1000
+    assert status_err_number(cap.accept_chunk(1000)) == 999
+    assert status_err_number(cap.accept_chunk(1)) == 8
+    assert status_err_number(cap.accept_chunk(0)) == 8
+    cap.close()
+    // Ratio binds during decoding, chunk by chunk, and poisons.
+    let cap2 = DecompressionCap.with_ratio(4194304, 100, 10)
+    assert status_err_number(cap2.accept_chunk(600)) == 999
+    assert cap2.remaining() == 400
+    assert status_err_number(cap2.accept_chunk(401)) == 8
+    cap2.close()
+    // Absolute cap still binds when it is tighter than the ratio.
+    let cap3 = DecompressionCap.with_ratio(50, 1000000, 100)
+    assert cap3.remaining() == 50
+    cap3.close()
+    // Zero compressed size or zero ratio admits no output.
+    let cap4 = DecompressionCap.with_ratio(4194304, 0, 100)
+    assert cap4.remaining() == 0
+    assert status_err_number(cap4.accept_chunk(1)) == 8
+    cap4.close()
+    let cap5 = DecompressionCap.with_ratio(4194304, 100, 0)
+    assert status_err_number(cap5.accept_chunk(1)) == 8
+    cap5.close()
+    // Post-hoc check: exact boundary passes, one byte over fails,
+    // and huge compressed sizes cannot overflow the comparison.
+    assert status_err_number(check_decompression_ratio(10, 1000, 100)) == 999
+    assert status_err_number(check_decompression_ratio(10, 1001, 100)) == 8
+    assert status_err_number(check_decompression_ratio(0, 1, 100)) == 8
+    assert status_err_number(check_decompression_ratio(10, 0, 0)) == 999
+    assert status_err_number(check_decompression_ratio(
+        18446744073709551615, 18446744073709551615, 100)) == 999
+}
+
+test "negative: budget split conserves allowance, clone path is linear" {
+    // StreamBudget/DecompressionCap/CancelToken/FrameDecoder are
+    // linear types: .clone() and silent drop do not compile, so the
+    // only sharing path is split(), and split conserves the total.
+    let budget = StreamBudget.new(4, 100)
+    assert status_err_number(budget.accept_message(40)) == 999
+    match budget.split(1, 30) {
+        .Ok(child) => {
+            // Parent kept 3 messages / 70 bytes, spent 1 / 40.
+            assert budget.messages_remaining() == 2
+            assert budget.bytes_remaining() == 30
+            assert status_err_number(child.accept_message(30)) == 999
+            assert status_err_number(child.accept_message(1)) == 8
+            child.close()
+        },
+        .Err(_) => assert false,
+    }
+    assert status_err_number(budget.accept_message(30)) == 999
+    assert status_err_number(budget.accept_message(1)) == 8
+    // A poisoned budget cannot split a fresh allowance out.
+    match budget.split(0, 0) {
+        .Ok(child) => {
+            child.close()
+            assert false
+        },
+        .Err(_) => assert true,
+    }
+    budget.close()
+    // Splitting more than remains is refused and changes nothing.
+    let small = StreamBudget.new(1, 10)
+    match small.split(2, 5) {
+        .Ok(child) => {
+            child.close()
+            assert false
+        },
+        .Err(_) => assert true,
+    }
+    assert small.messages_remaining() == 1 && small.bytes_remaining() == 10
+    small.close()
+    // Decompression split: parent + child == original, ratio included.
+    let cap = DecompressionCap.with_ratio(4194304, 10, 100)
+    match cap.split(400) {
+        .Ok(child) => {
+            assert cap.remaining() == 600
+            assert status_err_number(child.accept_chunk(400)) == 999
+            assert status_err_number(child.accept_chunk(1)) == 8
+            child.close()
+        },
+        .Err(_) => assert false,
+    }
+    assert status_err_number(cap.accept_chunk(600)) == 999
+    assert status_err_number(cap.accept_chunk(1)) == 8
+    cap.close()
+}
+
+test "negative: canonical varint mode rejects padded encodings everywhere" {
+    // Default decoding stays protobuf-lenient; canonical mode is the
+    // strict path for hashed/signed/deduplicated bytes.
+    assert err_text(decode_varint(bytes_of("8000"), 0)) == "OK"
+    assert err_text(decode_varint_canonical(bytes_of("8000"), 0)) != "OK"
+    assert err_text(decode_varint_canonical(bytes_of("8080808000"), 0)) != "OK"
+    assert err_text(decode_varint_canonical(bytes_of("00"), 0)) == "OK"
+    match decode_varint_canonical(bytes_of("ac02"), 0) {
+        .Ok(pair) => assert pair.0 == 300 && pair.1 == 2,
+        .Err(_) => assert false,
+    }
+    // Padded tag, padded value, padded length prefix: each refused.
+    assert err_text(decode_fields(bytes_of("880000"))) == "OK"
+    assert err_text(decode_fields_canonical(bytes_of("880000"))) != "OK"
+    assert err_text(decode_fields_canonical(bytes_of("088000"))) != "OK"
+    assert err_text(decode_fields_canonical(bytes_of("1282006162"))) != "OK"
+    assert err_text(decode_fields_canonical(bytes_of("12026162"))) == "OK"
+    // A padded varint hiding inside a proto2 group is refused too.
+    assert err_text(decode_fields(bytes_of("0b1080000c"))) == "OK"
+    assert err_text(decode_fields_canonical(bytes_of("0b1080000c"))) != "OK"
+    assert err_text(decode_fields_canonical(bytes_of("0b10000c"))) == "OK"
+    // Packed elements likewise.
+    assert err_text(decode_packed_varint(bytes_of("8000"))) == "OK"
+    assert err_text(decode_packed_varint_canonical(bytes_of("8000"))) != "OK"
+    match decode_packed_varint_canonical(bytes_of("ac0201")) {
+        .Ok(values) => assert values.len() == 2 && values[0] == 300,
+        .Err(_) => assert false,
+    }
+    // Reader form advances only on canonical input.
+    let r = Reader.of(bytes_of("8000"))
+    match r.varint_canonical() {
+        .Ok(_) => assert false,
+        .Err(_) => assert r.position() == 0,
+    }
+}
+
+test "negative: decompression ratio is the default, absolute-only is explicit" {
+    // The default gate bounds expansion: 10 compressed bytes admit
+    // 1000 at 100:1, not the full 4 MiB message cap. There is no
+    // zero-argument default that silently omits the ratio.
+    let def = DecompressionCap.default(10)
+    assert def.remaining() == 1000
+    assert status_err_number(def.accept_chunk(1001)) == 8
+    def.close()
+    let zero = DecompressionCap.default(0)
+    assert zero.remaining() == 0
+    zero.close()
+    // for_frame binds the ratio to the frame's own payload length,
+    // so a misstated compressed size cannot inflate the allowance.
+    let compressed = GrpcFrame { compressed: true,
+        payload: bytes_of("0102030405060708090a") }
+    let cap = DecompressionCap.for_frame(compressed)
+    assert cap.remaining() == 1000
+    cap.close()
+    let plain = GrpcFrame { compressed: false,
+        payload: bytes_of("0102030405060708090a") }
+    let cap2 = DecompressionCap.for_frame(plain)
+    assert cap2.remaining() == DEFAULT_MAX_MESSAGE_BYTES
+    cap2.close()
+    // Absolute-only remains available, spelled as the decision it is.
+    let abs = DecompressionCap.absolute_only(4194304)
+    assert abs.remaining() == 4194304
+    abs.close()
+    // Post-hoc form with ratio: expansion past 100:1 is refused even
+    // under the absolute cap.
+    assert status_err_number(check_decompressed_size_with_ratio(
+        10, 1000, DEFAULT_MAX_MESSAGE_BYTES, 100)) == 999
+    assert status_err_number(check_decompressed_size_with_ratio(
+        10, 1001, DEFAULT_MAX_MESSAGE_BYTES, 100)) == 8
+    assert status_err_number(check_decompressed_size_with_ratio(
+        1000000, DEFAULT_MAX_MESSAGE_BYTES + 1,
+        DEFAULT_MAX_MESSAGE_BYTES, 100)) == 8
+}
+
+test "negative: grpc-web-text streaming splits at every quantum offset" {
+    // A streamed body split at ANY offset -- inside a quantum,
+    // inside padding, between segments -- decodes to the same bytes.
+    let body = Vec.new<u8>()
+    for b in encode_frame(bytes_of("089601"), false) { body.push(b) }
+    match encode_grpc_web_status_trailer_frame(GrpcStatus.ok(), 1024) {
+        .Ok(frame) => for b in frame { body.push(b) },
+        .Err(_) => assert false,
+    }
+    let text = encode_grpc_web_text(body.clone())
+    loop (split: u64 = 0) {
+        if split > text.len() { break } else {
+            let decoder = GrpcWebTextDecoder.default()
+            let out = Vec.new<u8>()
+            match decoder.push(text[0..split]) {
+                .Ok(bytes) => for b in bytes { out.push(b) },
+                .Err(_) => assert false,
+            }
+            match decoder.push(text[split..text.len()]) {
+                .Ok(bytes) => for b in bytes { out.push(b) },
+                .Err(_) => assert false,
+            }
+            match decoder.finish() {
+                .Ok(bytes) => for b in bytes { out.push(b) },
+                .Err(_) => assert false,
+            }
+            assert hex_of(out) == hex_of(body)
+            continue(split + 1)
+        }
+    }
+    // Split inside the padding of a chunked segment boundary.
+    let seg = GrpcWebTextDecoder.new(1024)
+    match seg.push("YQ=") {
+        .Ok(bytes) => assert bytes.len() == 0 && seg.buffered_chars() == 3,
+        .Err(_) => assert false,
+    }
+    match seg.push("=YQ") {
+        .Ok(bytes) => assert hex_of(bytes) == "61",
+        .Err(_) => assert false,
+    }
+    match seg.push("==") {
+        .Ok(bytes) => assert hex_of(bytes) == "61",
+        .Err(_) => assert false,
+    }
+    match seg.finish() {
+        .Ok(bytes) => assert bytes.len() == 0,
+        .Err(_) => assert false,
+    }
+    // Final unpadded partial quantum flushes at finish; dangling
+    // single char or dangling padding is an error.
+    let fin = GrpcWebTextDecoder.new(1024)
+    assert err_text(fin.push("YWI")) == "OK"
+    match fin.finish() {
+        .Ok(bytes) => assert hex_of(bytes) == "6162",
+        .Err(_) => assert false,
+    }
+    let dangling = GrpcWebTextDecoder.new(1024)
+    assert err_text(dangling.push("Y")) == "OK"
+    assert err_text(dangling.finish()) != "OK"
+    let dangling_pad = GrpcWebTextDecoder.new(1024)
+    assert err_text(dangling_pad.push("YQ=")) == "OK"
+    assert err_text(dangling_pad.finish()) != "OK"
+    // URL-safe alphabet, whitespace, and non-zero trailing bits
+    // poison the decoder; nothing resyncs afterwards.
+    let urlsafe = GrpcWebTextDecoder.new(1024)
+    assert err_text(urlsafe.push("YQ--")) != "OK"
+    assert err_text(urlsafe.push("YQ==")) != "OK"
+    urlsafe.close()
+    let wrapped = GrpcWebTextDecoder.new(1024)
+    assert err_text(wrapped.push("YQ==\nYQ==")) != "OK"
+    wrapped.close()
+    let bits = GrpcWebTextDecoder.new(1024)
+    assert err_text(bits.push("YR")) == "OK"
+    assert err_text(bits.push("==")) != "OK"
+    bits.close()
+    // Aggregate decoded cap across the stream poisons.
+    let capped = GrpcWebTextDecoder.new(1)
+    assert err_text(capped.push("YQ==YQ==")) != "OK"
+    assert err_text(capped.finish()) != "OK"
+}
+
+test "negative: binary metadata base64 variants and edge whitespace rejected" {
+    // -bin values: padded and unpadded canonical forms only. The
+    // URL-safe alphabet, embedded/edge whitespace, interior padding
+    // (a second segment), and non-zero trailing bits are all refused,
+    // so one binary value cannot wear variant spellings past a check.
+    assert err_text(decode_metadata_value("x-bin", "YQ==")) == "OK"
+    assert err_text(decode_metadata_value("x-bin", "YQ")) == "OK"
+    assert err_text(decode_metadata_value("x-bin", "")) == "OK"
+    assert err_text(decode_metadata_value("x-bin", "-_8=")) != "OK"
+    assert err_text(decode_metadata_value("x-bin", "YQ== YQ==")) != "OK"
+    assert err_text(decode_metadata_value("x-bin", " YQ==")) != "OK"
+    assert err_text(decode_metadata_value("x-bin", "YQ== ")) != "OK"
+    assert err_text(decode_metadata_value("x-bin", "YQ==\n")) != "OK"
+    assert err_text(decode_metadata_value("x-bin", "YQ==YQ==")) != "OK"
+    assert err_text(decode_metadata_value("x-bin", "YR==")) != "OK"
+    assert err_text(decode_metadata_value("x-bin", "YQ===")) != "OK"
+    // ASCII values: edge spaces are trimmed by some HTTP hops and
+    // kept by others, so they are refused on encode, decode, and
+    // whole-block validation; interior spaces remain legal.
+    assert err_text(encode_metadata("x-a", str_bytes(" abc"))) != "OK"
+    assert err_text(encode_metadata("x-a", str_bytes("abc "))) != "OK"
+    assert err_text(encode_metadata("x-a", str_bytes(" "))) != "OK"
+    assert err_text(encode_metadata("x-a", str_bytes("a b"))) == "OK"
+    assert err_text(decode_metadata_value("x-a", " abc ")) != "OK"
+    let edge = Vec.new<(str, str)>()
+    edge.push(("x-a", " abc"))
+    assert err_text(validate_metadata_pairs(edge)) != "OK"
+    // Duplicate sensitive keys in -bin spelling are refused like the
+    // plain spelling; a single one is ordinary metadata.
+    let dup_bin = Vec.new<(str, str)>()
+    dup_bin.push(("authorization-bin", "YQ=="))
+    dup_bin.push(("authorization-bin", "YWI="))
+    assert err_text(validate_metadata_pairs(dup_bin)) != "OK"
+    let single_bin = Vec.new<(str, str)>()
+    single_bin.push(("authorization-bin", "YQ=="))
+    assert err_text(validate_metadata_pairs(single_bin)) == "OK"
+    let dup_host_bin = Vec.new<(str, str)>()
+    dup_host_bin.push(("host-bin", "YQ=="))
+    dup_host_bin.push(("host-bin", "YQ=="))
+    assert err_text(validate_metadata_pairs(dup_host_bin)) != "OK"
+    // A status message with edge spaces survives trailers exactly:
+    // they are percent-encoded, not left for a hop to trim.
+    let trailers = status_trailers(GrpcStatus.new(.NotFound, " gone "))
+    assert trailers[1].1 == "%20gone%20"
+    match parse_status(trailers) {
+        .Ok(status) => assert status.message == " gone ",
+        .Err(_) => assert false,
+    }
+}
+
+test "negative: deadline propagation never inflates or wraps" {
+    // The propagated header decodes to at most the remaining budget,
+    // at every unit boundary. 100000001u remaining must not become
+    // 101S (almost a second past the parent).
+    let values = Vec.new<u64>()
+    values.push(1)
+    values.push(99999999)
+    values.push(100000000)
+    values.push(100000001)
+    values.push(99999999999)
+    values.push(100000000000)
+    values.push(100000000001)
+    values.push(3599999964000000)
+    values.push(18446744073709551615)
+    for v in values {
+        let d = Deadline.from_timeout(0, v, v)
+        match decode_timeout_micros(d.timeout_header(0)) {
+            .Ok(decoded) => assert decoded <= v,
+            .Err(_) => assert false,
+        }
+    }
+    assert encode_timeout_micros_floor(100000001) == "100S"
+    assert encode_timeout_micros_floor(99999999) == "99999999u"
+    assert encode_timeout_micros_floor(0) == "0n"
+    // An expired parent propagates expired, never now+budget.
+    let parent = Deadline.from_timeout(0, 100, 100)
+    let child = parent.propagate(1000, 1000000)
+    assert child.expired(1000)
+    assert child.timeout_header(1000) == "0n"
+    // Near the clock maximum, now+budget saturates instead of
+    // wrapping to a small instant with a fresh-looking budget.
+    let near_max = Deadline.from_timeout(18446744073709551605, 100, 100)
+    assert near_max.expires_at() == 18446744073709551615
+    let propagated = near_max.propagate(18446744073709551610,
+        18446744073709551615)
+    assert propagated.remaining_micros(18446744073709551610) == 5
+    // The wire-maximum cap only binds beyond the wire maximum.
+    let huge = Deadline.from_timeout(0, 18446744073709551615,
+        18446744073709551615)
+    assert huge.timeout_header(0) == "99999999H"
+}
+
+test "negative: status mapping reverse table, unknown codes surface as unknown" {
+    // google.rpc HTTP table for all 17 codes.
+    let http = Vec.new<u64>()
+    http.push(200)
+    http.push(499)
+    http.push(500)
+    http.push(400)
+    http.push(504)
+    http.push(404)
+    http.push(409)
+    http.push(403)
+    http.push(429)
+    http.push(400)
+    http.push(409)
+    http.push(400)
+    http.push(501)
+    http.push(500)
+    http.push(503)
+    http.push(500)
+    http.push(401)
+    loop (n: u64 = 0) {
+        if n > 16 { break } else {
+            match status_from_number(n) {
+                .Some(code) => assert grpc_status_to_http_status(code) == http[n],
+                .None => assert false,
+            }
+            continue(n + 1)
+        }
+    }
+    // Unknown canonical code: UNKNOWN, message preserved.
+    let future = Vec.new<(str, str)>()
+    future.push(("grpc-status", "17"))
+    future.push(("grpc-message", "from the future"))
+    match parse_status(future) {
+        .Ok(status) => {
+            assert status_number(status.code) == 2
+            assert status.message == "from the future"
+        },
+        .Err(_) => assert false,
+    }
+    // Non-canonical spellings stay errors, as do duplicates.
+    let forms = Vec.new<str>()
+    forms.push("00")
+    forms.push("+5")
+    forms.push(" 5")
+    forms.push("5 ")
+    forms.push("100")
+    forms.push("")
+    for form in forms {
+        let pairs = Vec.new<(str, str)>()
+        pairs.push(("grpc-status", form.clone()))
+        assert err_text(parse_status(pairs)) != "OK"
+    }
+    // This side never emits a status its own parser would refuse:
+    // NUL message, oversize message, and a message that only exceeds
+    // the cap once percent-encoded are all refused, not truncated.
+    assert err_text(status_trailers_checked(
+        GrpcStatus.new(.Internal, "a\u{0}b"))) != "OK"
+    assert err_text(status_trailers_checked(
+        GrpcStatus.new(.Internal, repeated_str("x", 20000)))) != "OK"
+    assert err_text(status_trailers_checked(
+        GrpcStatus.new(.Internal, repeated_str("\n", 6000)))) != "OK"
+    assert err_text(status_trailers_checked(
+        GrpcStatus.new(.Internal, "boom"))) == "OK"
+    let bad_code = Vec.new<(str, str)>()
+    bad_code.push(("grpc-status", "00"))
+    assert err_text(encode_grpc_web_trailer_payload(bad_code)) != "OK"
+    let unknown_code = Vec.new<(str, str)>()
+    unknown_code.push(("grpc-status", "99"))
+    assert err_text(encode_grpc_web_trailer_payload(unknown_code)) != "OK"
+    let nul_message = Vec.new<(str, str)>()
+    nul_message.push(("grpc-status", "13"))
+    nul_message.push(("grpc-message", "a%00b"))
+    assert err_text(encode_grpc_web_trailer_payload(nul_message)) != "OK"
+    assert err_text(encode_grpc_web_status_trailer_frame(
+        GrpcStatus.new(.Internal, "a\u{0}b"), 1024)) != "OK"
+}
+
+test "negative: unknown group fields preserved past the per-message field cap" {
+    // A group whose body holds more fields than the default
+    // per-message cap, preserved via decode_fields_limit with a
+    // larger cap, must still re-encode through the checked encoder.
+    let inner_many = Vec.new<u8>()
+    loop (i: u64 = 0) {
+        if i >= 10001 { break } else {
+            inner_many.push(16)
+            inner_many.push(1)
+            continue(i + 1)
+        }
+    }
+    let outer = Vec.new<u8>()
+    outer.push(11)
+    for b in inner_many { outer.push(b) }
+    outer.push(12)
+    match decode_fields_limit(outer.clone(), 30000) {
+        .Ok(fields) => {
+            assert fields.len() == 1
+            match encode_fields_checked(fields) {
+                .Ok(bytes) => assert hex_of(bytes) == hex_of(outer),
+                .Err(_) => assert false,
+            }
+        },
+        .Err(_) => assert false,
+    }
+    // Exact depth boundary: 100 nested groups decode, 101 refuse.
+    let deep100 = Vec.new<u8>()
+    loop (i: u64 = 0) {
+        if i >= 100 { break } else { deep100.push(11)
+            continue(i + 1) }
+    }
+    loop (i: u64 = 0) {
+        if i >= 100 { break } else { deep100.push(12)
+            continue(i + 1) }
+    }
+    assert err_text(decode_fields(deep100.clone())) == "OK"
+    let deep101 = Vec.new<u8>()
+    loop (i: u64 = 0) {
+        if i >= 101 { break } else { deep101.push(11)
+            continue(i + 1) }
+    }
+    loop (i: u64 = 0) {
+        if i >= 101 { break } else { deep101.push(12)
+            continue(i + 1) }
+    }
+    assert err_text(decode_fields(deep101)) != "OK"
+    // A reserved field number hiding inside a group is refused, and
+    // a mismatched end tag at depth is refused.
+    let reserved_inner = Vec.new<u8>()
+    reserved_inner.push(11)
+    for b in encode_tag(19000, 0) { reserved_inner.push(b) }
+    reserved_inner.push(1)
+    reserved_inner.push(12)
+    assert err_text(decode_fields(reserved_inner)) != "OK"
+    assert err_text(decode_fields(bytes_of("0b130c14"))) != "OK"
+}
+
+test "negative: group nesting spends the shared depth budget" {
+    // Hand-built outer group + 100 inner groups is 101 deep: the
+    // checked encoder refuses it instead of emitting a message
+    // decode_fields would reject. Outer + 99 is exactly at the cap.
+    let inner100 = Vec.new<u8>()
+    loop (i: u64 = 0) {
+        if i >= 100 { break } else { inner100.push(11)
+            continue(i + 1) }
+    }
+    loop (i: u64 = 0) {
+        if i >= 100 { break } else { inner100.push(12)
+            continue(i + 1) }
+    }
+    let g101 = Vec.new<Field>()
+    g101.push(.Group(1, inner100.clone()))
+    assert err_text(encode_fields_checked(g101)) != "OK"
+    let inner99 = Vec.new<u8>()
+    loop (i: u64 = 0) {
+        if i >= 99 { break } else { inner99.push(11)
+            continue(i + 1) }
+    }
+    loop (i: u64 = 0) {
+        if i >= 99 { break } else { inner99.push(12)
+            continue(i + 1) }
+    }
+    let g100 = Vec.new<Field>()
+    g100.push(.Group(1, inner99))
+    match encode_fields_checked(g100) {
+        .Ok(bytes) => assert err_text(decode_fields(bytes)) == "OK",
+        .Err(_) => assert false,
+    }
+    // Embedded-message depth and group depth share one budget:
+    // 100-deep groups at depth 0 fit, at depth 1 they do not, and
+    // any group at depth 100 exceeds it while plain fields fit.
+    assert err_text(decode_fields_at_depth(inner100.clone(), 0, 100)) == "OK"
+    assert err_text(decode_fields_at_depth(inner100.clone(), 1, 100)) != "OK"
+    assert err_text(decode_fields_at_depth(bytes_of("0b0c"), 100, 100)) != "OK"
+    assert err_text(decode_fields_at_depth(bytes_of("0801"), 100, 100)) == "OK"
+}
+
+test "negative: frame decoders bound aggregate messages and bytes per stream" {
+    // Byte aggregate: two 4-byte frames fit a 10-byte budget, the
+    // third is refused and poisons instead of being delivered.
+    let d = FrameDecoder.with_budget(1024, 4096, 100, 10)
+    loop (i: u64 = 0) {
+        if i >= 3 { break } else {
+            assert err_text(d.push(encode_frame(bytes_of("01020304"), false))) == "OK"
+            continue(i + 1)
+        }
+    }
+    match d.take_frame() { .Ok(.Some(_)) => {}, _ => assert false }
+    match d.take_frame() { .Ok(.Some(_)) => {}, _ => assert false }
+    assert d.messages_seen() == 2 && d.bytes_seen() == 8
+    match d.take_frame() { .Ok(_) => assert false, .Err(_) => assert true }
+    assert err_text(d.push(bytes_of("0000000000"))) != "OK"
+    d.close()
+    // Message-count aggregate binds even for empty frames.
+    let counted = FrameDecoder.with_budget(1024, 4096, 2, 1000000)
+    loop (i: u64 = 0) {
+        if i >= 3 { break } else {
+            assert err_text(counted.push(bytes_of("0000000000"))) == "OK"
+            continue(i + 1)
+        }
+    }
+    match counted.take_frame() { .Ok(.Some(_)) => {}, _ => assert false }
+    match counted.take_frame() { .Ok(.Some(_)) => {}, _ => assert false }
+    match counted.take_frame() { .Ok(_) => assert false, .Err(_) => assert true }
+    counted.close()
+    // The default decoder carries the default stream budget: frame
+    // DEFAULT_MAX_STREAM_MESSAGES + 1 is refused, not delivered.
+    let def = FrameDecoder.new()
+    loop (i: u64 = 0) {
+        if i >= DEFAULT_MAX_STREAM_MESSAGES { break } else {
+            assert err_text(def.push(bytes_of("0000000000"))) == "OK"
+            match def.take_frame() { .Ok(.Some(_)) => {}, _ => assert false }
+            continue(i + 1)
+        }
+    }
+    assert err_text(def.push(bytes_of("0000000000"))) == "OK"
+    match def.take_frame() { .Ok(_) => assert false, .Err(_) => assert true }
+    def.close()
+    // gRPC-Web streaming: data then trailer across split chunks,
+    // trailer last and unique, aggregate bound, reserved flags.
+    let web = GrpcWebFrameDecoder.new()
+    let data_frame = encode_frame(bytes_of("089601"), false)
+    assert err_text(web.push(data_frame[0..3].to_vec())) == "OK"
+    match web.take_frame() { .Ok(.None) => {}, _ => assert false }
+    assert err_text(web.push(data_frame[3..data_frame.len()].to_vec())) == "OK"
+    match web.take_frame() {
+        .Ok(.Some(frame)) => assert !frame.trailer,
+        _ => assert false,
+    }
+    match encode_grpc_web_status_trailer_frame(GrpcStatus.ok(), 1024) {
+        .Ok(frame) => assert err_text(web.push(frame)) == "OK",
+        .Err(_) => assert false,
+    }
+    match web.take_frame() {
+        .Ok(.Some(frame)) => assert frame.trailer,
+        _ => assert false,
+    }
+    assert err_text(web.push(data_frame.clone())) != "OK"
+    web.close()
+    // Trailer plus smuggled data in one buffer: trailer delivered,
+    // the next take refuses.
+    let smuggled = GrpcWebFrameDecoder.new()
+    let both = Vec.new<u8>()
+    match encode_grpc_web_status_trailer_frame(GrpcStatus.ok(), 1024) {
+        .Ok(frame) => for b in frame { both.push(b) },
+        .Err(_) => assert false,
+    }
+    for b in encode_frame(bytes_of("089601"), false) { both.push(b) }
+    assert err_text(smuggled.push(both)) == "OK"
+    match smuggled.take_frame() {
+        .Ok(.Some(frame)) => assert frame.trailer,
+        _ => assert false,
+    }
+    match smuggled.take_frame() { .Ok(_) => assert false, .Err(_) => assert true }
+    smuggled.close()
+    // Compressed-trailer flag 0x81 poisons on the first byte.
+    let bad_flag = GrpcWebFrameDecoder.new()
+    assert err_text(bad_flag.push(bytes_of("81"))) == "OK"
+    match bad_flag.take_frame() { .Ok(_) => assert false, .Err(_) => assert true }
+    bad_flag.close()
+    // Web aggregate budget counts the trailer frame too.
+    let web_budget = GrpcWebFrameDecoder.with_budget(1024, 4096, 1, 1000000)
+    assert err_text(web_budget.push(encode_frame(bytes_of("01"), false))) == "OK"
+    match encode_grpc_web_status_trailer_frame(GrpcStatus.ok(), 1024) {
+        .Ok(frame) => assert err_text(web_budget.push(frame)) == "OK",
+        .Err(_) => assert false,
+    }
+    match web_budget.take_frame() { .Ok(.Some(_)) => {}, _ => assert false }
+    match web_budget.take_frame() { .Ok(_) => assert false, .Err(_) => assert true }
+    web_budget.close()
+    // StreamBudget binds to a frame's actual payload length.
+    let budget = StreamBudget.new(10, 3)
+    let frame = GrpcFrame { compressed: false, payload: bytes_of("01020304") }
+    assert status_err_number(budget.accept_frame(frame)) == 8
+    budget.close()
+}
+
+test "negative: metadata sensitive family smuggling variants refused" {
+    // Plain + "-bin" authorization is two credentials to a hop that
+    // strips "-bin"; underscore/dot spellings are the protocol key
+    // to a hop that rewrites them to '-'. Families, not spellings.
+    let both_auth = Vec.new<(str, str)>()
+    both_auth.push(("authorization", "Bearer faketokenaaa"))
+    both_auth.push(("authorization-bin", "QmVhcmVyIGZha2V0b2tlbmJiYg=="))
+    assert err_text(validate_metadata_pairs(both_auth)) != "OK"
+    assert status_err_number(bearer_token(both_auth)) == 16
+    let single_bin = Vec.new<(str, str)>()
+    single_bin.push(("authorization-bin", "YQ=="))
+    assert err_text(validate_metadata_pairs(single_bin)) == "OK"
+    assert err_text(encode_metadata("authorization-bin", str_bytes("x"))) == "OK"
+    for key in ["grpc_status", "grpc.status", "grpc-status-bin",
+            "grpc-timeout-bin", "content-type-bin", "host_bin",
+            "te-bin", "authorization_bin", "authorization-bin-bin"] {
+        let pairs = Vec.new<(str, str)>()
+        pairs.push((key.clone(), "YQ=="))
+        assert err_text(validate_metadata_pairs(pairs)) != "OK"
+        assert err_text(validate_user_metadata(pairs)) != "OK"
+        assert err_text(encode_metadata(key, str_bytes("x"))) != "OK"
+        assert err_text(decode_metadata_value(key, "YQ==")) != "OK"
+    }
+    assert is_reserved_metadata_key("grpc_status")
+    assert is_reserved_metadata_key("grpc.status")
+    assert is_binary_metadata_key("x_bin")
+    assert !is_reserved_metadata_key("x-grpc-status")
+    // Ordinary multi-value and plain/-bin pairs stay legal: only
+    // sensitive families are single-spelling.
+    let ordinary = Vec.new<(str, str)>()
+    ordinary.push(("x-trace", "abc"))
+    ordinary.push(("x-trace-bin", "YQ=="))
+    ordinary.push(("x-trace", "def"))
+    assert err_text(validate_metadata_pairs(ordinary)) == "OK"
+    // Case alone is not a variant: HTTP names are case-insensitive.
+    let capital = Vec.new<(str, str)>()
+    capital.push(("Authorization", "Bearer faketokenaaa"))
+    match bearer_token(capital) {
+        .Ok(token) => assert token == "faketokenaaa",
+        .Err(_) => assert false,
+    }
+}
+
+test "negative: reflection disclosure and interceptor method encoding" {
+    assert is_reflection_method(
+        "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo")
+    assert is_reflection_method(
+        "/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo")
+    assert !is_reflection_method("/grpc.reflection.v1.ServerReflection/Other")
+    assert !is_reflection_method("/pkg.Svc/ServerReflectionInfo")
+    let read_scopes = Vec.new<str>()
+    read_scopes.push("read")
+    let reader = Principal { subject: "user-1", scopes: read_scopes }
+    // Reflection is never open to any authenticated principal, and
+    // a non-admin scope does not open it either.
+    assert status_err_number(authorize_method(.Some(reader.clone()),
+        "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo", "")) == 7
+    assert status_err_number(authorize_method(.Some(reader.clone()),
+        "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo", "admin")) == 7
+    let admin_scopes = Vec.new<str>()
+    admin_scopes.push("admin")
+    let admin = Principal { subject: "ops-1", scopes: admin_scopes }
+    assert status_err_number(authorize_method(.Some(admin.clone()),
+        "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo", "admin")) == 999
+    // Encoded / non-canonical methods are denied even when a scope
+    // matches the encoded string verbatim or no scope is required:
+    // the router may decode them into a different method.
+    for method in ["/pkg.Svc%2fAdmin", "/pkg.Svc/Admin/", "//pkg.Svc/Admin",
+            "/pkg.Svc\\Admin", "/pkg..Svc/Admin", "/pkg.Svc/./Admin",
+            "pkg.Svc/Admin", "/pkg.Svc/Admin?x=1", ""] {
+        let scopes = Vec.new<str>()
+        scopes.push(method.clone())
+        let p = Principal { subject: "user-1", scopes: scopes }
+        assert status_err_number(authorize_method(.Some(p.clone()),
+            method, "admin")) == 7
+        assert status_err_number(authorize_method(.Some(p),
+            method, "")) == 7
+    }
+    // Empty or edge-whitespace subject is no identity; wildcard
+    // scopes grant nothing.
+    let star = Vec.new<str>()
+    star.push("*")
+    let anon = Principal { subject: "", scopes: star.clone() }
+    assert status_err_number(authorize_method(.Some(anon),
+        "/pkg.Svc/Admin", "")) == 16
+    let spaced = Principal { subject: " user-1", scopes: star.clone() }
+    assert status_err_number(authorize_method(.Some(spaced),
+        "/pkg.Svc/Admin", "")) == 16
+    let wildcard = Principal { subject: "user-1", scopes: star }
+    assert status_err_number(authorize_method(.Some(wildcard),
+        "/pkg.Svc/Admin", "admin")) == 7
+    // Empty required scope now fails closed; any-authenticated is an
+    // explicit opt-in only.
+    assert status_err_number(authorize_method(.Some(reader.clone()),
+        "/pkg.Svc/Get", "")) == 7
+    assert status_err_number(authorize_method_any_authenticated(
+        .Some(reader), "/pkg.Svc/Get")) == 999
+}
+
+test "negative: retry amplification budget caps attempts and backoff" {
+    assert is_retryable_status(.Unavailable)
+    assert is_retryable_status(.Aborted)
+    for code in [StatusCode.Ok, StatusCode.Cancelled, StatusCode.Unknown,
+            StatusCode.InvalidArgument, StatusCode.DeadlineExceeded,
+            StatusCode.NotFound, StatusCode.PermissionDenied,
+            StatusCode.ResourceExhausted, StatusCode.Unimplemented,
+            StatusCode.Internal, StatusCode.Unauthenticated] {
+        assert !is_retryable_status(code)
+    }
+    let deadline = Deadline.from_timeout(0, 10000000, 10000000)
+    let budget = RetryBudget.default()
+    assert budget.attempts_used() == 1 && budget.attempts_remaining() == 2
+    match budget.authorize_retry(
+            GrpcStatus.new(.Unavailable, "down"), true, deadline, 0) {
+        .Ok(backoff) => assert backoff == 100000,
+        .Err(_) => assert false,
+    }
+    match budget.authorize_retry(
+            GrpcStatus.new(.Unavailable, "down"), true, deadline, 0) {
+        .Ok(backoff) => assert backoff == 200000,
+        .Err(_) => assert false,
+    }
+    // Third grant would be a fourth attempt: ceiling, then poison.
+    assert status_err_number(budget.authorize_retry(
+        GrpcStatus.new(.Unavailable, "down"), true, deadline, 0)) == 8
+    assert budget.attempts_remaining() == 0
+    assert status_err_number(budget.authorize_retry(
+        GrpcStatus.new(.Unavailable, "down"), true, deadline, 0)) == 8
+    budget.close()
+    // Non-idempotent and non-retryable refusals poison: the caller
+    // cannot shop for a different answer with another status.
+    let unsafe = RetryBudget.default()
+    assert status_err_number(unsafe.authorize_retry(
+        GrpcStatus.new(.Unavailable, "down"), false, deadline, 0)) == 9
+    assert status_err_number(unsafe.authorize_retry(
+        GrpcStatus.new(.Unavailable, "down"), true, deadline, 0)) == 8
+    unsafe.close()
+    let denied = RetryBudget.default()
+    assert status_err_number(denied.authorize_retry(
+        GrpcStatus.new(.PermissionDenied, "no"), true, deadline, 0)) == 9
+    denied.close()
+    // Attempt ceiling and backoff floor are clamped, never zero.
+    let clamped = RetryBudget.new(100, 0, 0)
+    assert clamped.attempts_remaining() == MAX_RETRY_ATTEMPTS - 1
+    match clamped.authorize_retry(
+            GrpcStatus.new(.Aborted, "conflict"), true, deadline, 0) {
+        .Ok(backoff) => assert backoff == MIN_RETRY_BACKOFF_MICROS,
+        .Err(_) => assert false,
+    }
+    clamped.close()
+    // Backoff doubles to the cap and stops there.
+    let capped = RetryBudget.new(5, 100000, 150000)
+    for expected in [100000u64, 150000, 150000, 150000] {
+        match capped.authorize_retry(
+                GrpcStatus.new(.Unavailable, "down"), true, deadline, 0) {
+            .Ok(backoff) => assert backoff == expected,
+            .Err(_) => assert false,
+        }
+    }
+    capped.close()
+    // A backoff that does not fit inside the deadline is refused.
+    let tight = RetryBudget.default()
+    let short_deadline = Deadline.from_timeout(0, 100000, 100000)
+    assert status_err_number(tight.authorize_retry(
+        GrpcStatus.new(.Unavailable, "down"), true, short_deadline, 0)) == 4
+    tight.close()
+}
+
+test "negative: flow-control window violation and overflow poison" {
+    let window = FlowControlWindow.default()
+    assert window.available() == DEFAULT_FLOW_CONTROL_WINDOW
+    assert status_err_number(window.consume(DEFAULT_FLOW_CONTROL_WINDOW)) == 999
+    assert window.available() == 0
+    // One byte beyond the advertised window ends the stream.
+    assert status_err_number(window.consume(1)) == 8
+    assert window.available() == 0
+    assert status_err_number(window.replenish(100)) == 8
+    window.close()
+    // Zero increment is a caller bug, not a violation: no state change.
+    let w2 = FlowControlWindow.new(100)
+    assert status_err_number(w2.replenish(0)) == 3
+    assert w2.available() == 100
+    let frame = GrpcFrame { compressed: false, payload: bytes_of("0102030405060708090a") }
+    assert status_err_number(w2.consume_frame(frame)) == 999
+    assert w2.available() == 85
+    // Split conserves credit between connection and stream windows.
+    match w2.split(30) {
+        .Ok(child) => {
+            assert w2.available() == 55
+            assert child.available() == 30
+            assert status_err_number(child.consume(31)) == 8
+            child.close()
+        },
+        .Err(_) => assert false,
+    }
+    match w2.split(56) {
+        .Ok(child) => { child.close(); assert false },
+        .Err(_) => assert true,
+    }
+    assert w2.available() == 55
+    w2.close()
+    // Window ceiling: construction clamps, replenish past 2^31-1
+    // is a flow-control error, exact-boundary replenish is legal.
+    let maxed = FlowControlWindow.new(MAX_FLOW_CONTROL_WINDOW + 100)
+    assert maxed.available() == MAX_FLOW_CONTROL_WINDOW
+    assert status_err_number(maxed.replenish(1)) == 8
+    maxed.close()
+    let edge = FlowControlWindow.new(MAX_FLOW_CONTROL_WINDOW - 10)
+    assert status_err_number(edge.replenish(10)) == 999
+    assert edge.available() == MAX_FLOW_CONTROL_WINDOW
+    edge.close()
+}
+
+test "negative: trailer injection family variants and status-less encode" {
+    for payload in [
+            "grpc-status: 5\r\ngrpc_status: 0\r\n",
+            "grpc-status: 5\r\ngrpc-status-bin: MA==\r\n",
+            "grpc-status: 5\r\ngrpc_message: gone\r\n",
+            "grpc-status: 5\r\ngrpc-message-bin: Z29uZQ==\r\n",
+            "grpc_status: 0\r\n"] {
+        assert err_text(parse_grpc_web_status(str_bytes(payload))) != "OK"
+    }
+    let variant = Vec.new<(str, str)>()
+    variant.push(("grpc_status", "0"))
+    assert is_trailers_only(variant)
+    assert err_text(parse_status(variant)) != "OK"
+    // Encoding a trailer payload with no grpc-status manufactures
+    // a trailer every conforming parser refuses; refuse here.
+    let custom_only = Vec.new<(str, str)>()
+    custom_only.push(("x-note", "hi"))
+    assert err_text(encode_grpc_web_trailer_payload(custom_only)) != "OK"
+    let smuggled = Vec.new<(str, str)>()
+    smuggled.push(("grpc-status", "5"))
+    smuggled.push(("grpc_status", "0"))
+    assert err_text(encode_grpc_web_trailer_payload(smuggled)) != "OK"
+    let good = Vec.new<(str, str)>()
+    good.push(("x-note", "hi"))
+    good.push(("grpc-status", "5"))
+    match encode_grpc_web_trailer_payload(good) {
+        .Ok(payload) => match parse_grpc_web_status(payload) {
+            .Ok(status) => assert status_number(status.code) == 5,
+            .Err(_) => assert false,
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "negative: deadline header parsing overflow and variant deadline" {
+    // Wire maximum is exact, never wraps; one digit past the wire
+    // form, signs, spaces, and fractions are refused, not parsed.
+    match decode_timeout_micros("99999999H") {
+        .Ok(v) => assert v == 359999996400000000,
+        .Err(_) => assert false,
+    }
+    for bad in ["100000000H", "+5S", " 5S", "5S ", "5.0S", "05S",
+            "5", "S", "99999999h", "18446744073709551615S"] {
+        assert err_text(decode_timeout_micros(bad)) != "OK"
+    }
+    // Cap boundary is exact in both resolutions.
+    match decode_timeout_micros_capped("1S", 1000000) {
+        .Ok(v) => assert v == 1000000,
+        .Err(_) => assert false,
+    }
+    assert err_text(decode_timeout_micros_capped("1000001u", 1000000)) != "OK"
+    match decode_timeout_nanos_capped("99999999n", 99999999) {
+        .Ok(v) => assert v == 99999999,
+        .Err(_) => assert false,
+    }
+    assert err_text(decode_timeout_nanos_capped("100000000n", 99999999)) != "OK"
+    assert err_text(decode_timeout_nanos_capped(
+        "99999999H", 18446744073709551615)) != "OK"
+    // A client header at the wire maximum is clamped to the server
+    // cap, never honoured literally.
+    match Deadline.from_header(0, .Some("99999999H"), 1000,
+            DEFAULT_MAX_TIMEOUT_MICROS) {
+        .Ok(d) => assert d.remaining_micros(0) == DEFAULT_MAX_TIMEOUT_MICROS,
+        .Err(_) => assert false,
+    }
+    // Variant deadline next to the real one: refuse, never pick.
+    for variant_key in ["grpc_timeout", "grpc-timeout-bin", "grpc.timeout"] {
+        let pairs = Vec.new<(str, str)>()
+        pairs.push(("grpc-timeout", "1S"))
+        pairs.push((variant_key.clone(), "99999999H"))
+        assert err_text(Deadline.from_metadata(0, pairs, 1000,
+            DEFAULT_MAX_TIMEOUT_MICROS)) != "OK"
+    }
+    assert encode_timeout_millis(18446744073709551615) == "99999999H"
+}
+
+test "negative: compression bomb aggregate ratio boundary charged decompressed" {
+    // Exact ratio + exact aggregate budget passes; the next byte
+    // of decompressed output is refused even though its compressed
+    // frame is tiny.
+    let budget = StreamBudget.new(100, 1000)
+    let frame = GrpcFrame { compressed: true,
+        payload: bytes_of("0102030405060708090a") }
+    assert status_err_number(budget.accept_decompressed(frame, 1000)) == 999
+    assert budget.bytes_seen() == 1000
+    assert status_err_number(budget.accept_decompressed(frame, 10)) == 8
+    budget.close()
+    // One byte past the ratio poisons: re-presenting the same frame
+    // with a smaller claimed size does not reopen the budget.
+    let ratio = StreamBudget.new(100, 1000000)
+    assert status_err_number(ratio.accept_decompressed(frame, 1001)) == 8
+    assert status_err_number(ratio.accept_decompressed(frame, 10)) == 8
+    ratio.close()
+    // Empty compressed payload admits no output; zero output is fine.
+    let empty = StreamBudget.new(100, 1000)
+    let empty_frame = GrpcFrame { compressed: true, payload: Vec.new<u8>() }
+    assert status_err_number(empty.accept_decompressed(empty_frame, 0)) == 999
+    assert status_err_number(empty.accept_decompressed(empty_frame, 1)) == 8
+    empty.close()
+    // Uncompressed frames are charged their payload exactly; a
+    // smaller claimed size is a mismatch and poisons.
+    let plain_budget = StreamBudget.new(100, 1000)
+    let plain = GrpcFrame { compressed: false,
+        payload: bytes_of("0102030405060708090a") }
+    assert status_err_number(plain_budget.accept_decompressed(plain, 9)) == 8
+    assert status_err_number(plain_budget.accept_decompressed(plain, 10)) == 8
+    plain_budget.close()
+    let plain_ok = StreamBudget.new(100, 1000)
+    assert status_err_number(plain_ok.accept_decompressed(plain, 10)) == 999
+    plain_ok.close()
+    // Custom ratio boundary is exact too.
+    let custom = StreamBudget.new(100, 1000000)
+    assert status_err_number(custom.accept_decompressed_with_ratio(
+        frame, 100, 10)) == 999
+    assert status_err_number(custom.accept_decompressed_with_ratio(
+        frame, 101, 10)) == 8
+    custom.close()
+}
+
+test "negative r6: grpc-message invalid percent escapes and edge spaces" {
+    // Truncated, non-hex, and doubled escapes are errors, never a
+    // best-effort decode a second hop could read differently.
+    for bad in ["%", "%2", "a%", "a%2", "%2G", "%G2", "%%20", "% 20",
+            "a%00b"] {
+        assert err_text(grpc_message_decode(bad)) != "OK"
+    }
+    // Percent-decoded bytes must be valid UTF-8: lone 0xFF, a broken
+    // sequence, an overlong encoding of '/', a UTF-16 surrogate, and
+    // a truncated multi-byte sequence are all refused.
+    for bad in ["%FF", "%C3%28", "%C0%AF", "%ED%A0%80", "%E2%82"] {
+        assert err_text(grpc_message_decode(bad)) != "OK"
+    }
+    // A literal leading/trailing space is trimmed by HTTP hops, so it
+    // must arrive as %20 (exactly what the encoder emits); accepting
+    // it raw made parse_status disagree with validate_metadata_pairs.
+    for bad in [" gone", "gone ", " "] {
+        assert err_text(grpc_message_decode(bad)) != "OK"
+    }
+    let literal_edge = Vec.new<(str, str)>()
+    literal_edge.push(("grpc-status", "5"))
+    literal_edge.push(("grpc-message", " gone "))
+    assert err_text(parse_status(literal_edge)) != "OK"
+    assert err_text(validate_metadata_pairs(literal_edge)) != "OK"
+    // Decoding happens exactly once: %2520 is the text "%20", not a
+    // space smuggled through a second decode at the next hop.
+    match grpc_message_decode("%2520") {
+        .Ok(m) => assert m == "%20",
+        .Err(_) => assert false,
+    }
+    // Lowercase hex is a legitimate escape spelling.
+    match grpc_message_decode("a%0ab%2fc") {
+        .Ok(m) => assert m == "a\nb/c",
+        .Err(_) => assert false,
+    }
+}
+
+test "negative r6: metadata value control chars swept byte by byte" {
+    // Every C0 control, DEL, and non-ASCII byte is refused in an
+    // ASCII metadata value on encode, not just CR/LF.
+    for b in 0..32 {
+        let v = Vec.new<u8>()
+        v.push(97)
+        v.push(b.to_u8())
+        v.push(98)
+        assert err_text(encode_metadata("x-a", v)) != "OK"
+    }
+    for b in [127u64, 128, 255] {
+        let v = Vec.new<u8>()
+        v.push(97)
+        v.push(b.to_u8())
+        assert err_text(encode_metadata("x-a", v)) != "OK"
+    }
+    // Same on decode and whole-block validation, tab included: an
+    // interior space is legal, an interior tab is a control byte.
+    for bad in ["a\tb", "a\rb", "a\nb", "a\u{0}b", "a\u{1b}b",
+            "a\u{7f}b", "caf\u{e9}"] {
+        assert err_text(decode_metadata_value("x-a", bad)) != "OK"
+        let pairs = Vec.new<(str, str)>()
+        pairs.push(("x-a", bad.clone()))
+        assert err_text(validate_metadata_pairs(pairs)) != "OK"
+    }
+    assert err_text(decode_metadata_value("x-a", "a b")) == "OK"
+    assert err_text(decode_metadata_value("x-a", "")) == "OK"
+    // Control bytes cannot hide in a -bin value's base64 text either.
+    for bad in ["YQ==\n", "Y Q==", "YQ==\t", "\r\nYQ=="] {
+        assert err_text(decode_metadata_value("x-bin", bad)) != "OK"
+    }
+    // ...but the decoded binary payload may hold any byte: that is
+    // what -bin exists for.
+    match encode_metadata("x-bin", bytes_of("0001027f80ff")) {
+        .Ok(pair) => match decode_metadata_value("x-bin", pair.1) {
+            .Ok(v) => assert hex_of(v) == "0001027f80ff",
+            .Err(_) => assert false,
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "negative r6: deadline propagation remaining checked before downstream" {
+    let parent = Deadline.from_timeout(0, 10000, 10000)
+    // Remaining (1000) below the caller's minimum usable budget is
+    // refused up front instead of handing downstream a deadline it
+    // cannot meet.
+    assert status_err_number(parent.propagate_checked(9000, 100000, 2000)) == 4
+    // Exactly the minimum remaining is usable, capped by budget.
+    match parent.propagate_checked(9000, 500, 500) {
+        .Ok(child) => assert child.remaining_micros(9000) == 500,
+        .Err(_) => assert false,
+    }
+    // A huge budget never inflates past the parent's remaining.
+    match parent.propagate_checked(9000, 100000000, 1000) {
+        .Ok(child) => assert child.remaining_micros(9000) == 1000,
+        .Err(_) => assert false,
+    }
+    // Zero budget and an expired parent are refusals, not a fresh
+    // or already-dead child the caller might still dispatch.
+    assert status_err_number(parent.propagate_checked(9000, 0, 0)) == 4
+    assert status_err_number(parent.propagate_checked(10000, 100000, 0)) == 4
+    assert status_err_number(parent.propagate_checked(20000, 100000, 0)) == 4
+    // Remaining is monotonic and the propagated header never decodes
+    // past it at unit boundaries.
+    let d = Deadline.from_timeout(0, 1000001, 1000001)
+    assert d.remaining_micros(1) == 1000000
+    assert d.timeout_header(1) == "1S"
+    assert d.remaining_micros(2) == 999999
+    assert d.timeout_header(2) == "999999u"
+    assert d.remaining_micros(1000001) == 0
+    assert d.timeout_header(1000001) == "0n"
+}
+
+test "negative r6: retry jitter deterministic seed bounded and deadline-fit" {
+    // Same seed + attempt + backoff: same jitter, every time (test
+    // and replay determinism). Jitter is only ever added on top of
+    // the exponential floor, bounded by the backoff itself.
+    for seed in 0..64 {
+        for attempt in 1..6 {
+            let j = retry_jitter_micros(seed, attempt, 100000)
+            assert j == retry_jitter_micros(seed, attempt, 100000)
+            assert j <= 100000
+        }
+    }
+    assert retry_jitter_micros(42, 1, 0) == 0
+    assert retry_jitter_micros(42, 1, 1) <= 1
+    // Different seeds decorrelate (no synchronized retry herd) and
+    // the attempt number feeds the mix.
+    let base = retry_jitter_micros(0, 1, 100000)
+    let seed_varies = loop (seed: u64 = 1) {
+        if seed >= 64 { break false }
+        else if retry_jitter_micros(seed, 1, 100000) != base { break true }
+        else { continue(seed + 1) }
+    }
+    assert seed_varies
+    let attempt_varies = loop (attempt: u64 = 2) {
+        if attempt >= 6 { break false }
+        else if retry_jitter_micros(7, attempt, 100000)
+                != retry_jitter_micros(7, 1, 100000) { break true }
+        else { continue(attempt + 1) }
+    }
+    assert attempt_varies
+    // Seeded authorisation: total wait in [backoff, 2*backoff], and
+    // two budgets with the same seed agree exactly.
+    let deadline = Deadline.from_timeout(0, 100000000, 100000000)
+    let b1 = RetryBudget.default()
+    let b2 = RetryBudget.default()
+    let w1 = match b1.authorize_retry_seeded(
+            GrpcStatus.new(.Unavailable, "down"), true, deadline, 0, 12345) {
+        .Ok(w) => w,
+        .Err(_) => 0,
+    }
+    let w2 = match b2.authorize_retry_seeded(
+            GrpcStatus.new(.Unavailable, "down"), true, deadline, 0, 12345) {
+        .Ok(w) => w,
+        .Err(_) => 0,
+    }
+    assert w1 == w2
+    assert w1 >= DEFAULT_RETRY_BASE_BACKOFF_MICROS
+    assert w1 <= 2 * DEFAULT_RETRY_BASE_BACKOFF_MICROS
+    b1.close()
+    b2.close()
+    // The deadline-fit check charges backoff + jitter, not backoff
+    // alone: remaining exactly equal to the total wait is refused
+    // (and poisons), one microsecond more is authorised.
+    let jitter = retry_jitter_micros(999, 1, DEFAULT_RETRY_BASE_BACKOFF_MICROS)
+    let total = DEFAULT_RETRY_BASE_BACKOFF_MICROS + jitter
+    let tight = RetryBudget.default()
+    let tight_deadline = Deadline.from_timeout(0, total, total)
+    assert status_err_number(tight.authorize_retry_seeded(
+        GrpcStatus.new(.Unavailable, "down"), true, tight_deadline, 0, 999)) == 4
+    assert tight.attempts_remaining() == 0
+    tight.close()
+    let fits = RetryBudget.default()
+    let fits_deadline = Deadline.from_timeout(0, total + 1, total + 1)
+    match fits.authorize_retry_seeded(
+            GrpcStatus.new(.Unavailable, "down"), true, fits_deadline, 0, 999) {
+        .Ok(w) => assert w == total,
+        .Err(_) => assert false,
+    }
+    fits.close()
+}
+
+test "negative r6: flow window split fairness cannot starve later streams" {
+    // Fair split with the remaining-share count: 100 over 3 streams
+    // is 33/33/34 -- max-min differs by at most one byte, and the
+    // total is conserved exactly.
+    let window = FlowControlWindow.new(100)
+    let first = match window.split_fair(3) {
+        .Ok(child) => { let n = child.available(); child.close(); n },
+        .Err(_) => 999,
+    }
+    assert first == 33
+    assert window.available() == 67
+    // The first stream cannot take more than its fair share even
+    // though a greedy split(100) would have allowed it.
+    let greedy = FlowControlWindow.new(90)
+    match greedy.split_fair(3) {
+        .Ok(child) => {
+            assert child.available() == 30
+            child.close()
+        },
+        .Err(_) => assert false,
+    }
+    greedy.close()
+    let second = match window.split_fair(2) {
+        .Ok(child) => { let n = child.available(); child.close(); n },
+        .Err(_) => 999,
+    }
+    assert second == 33
+    let third = match window.split_fair(1) {
+        .Ok(child) => { let n = child.available(); child.close(); n },
+        .Err(_) => 999,
+    }
+    assert third == 34
+    assert window.available() == 0
+    assert first + second + third == 100
+    window.close()
+    // Remainder case: 101 over 3 is 33/34/34.
+    let rem = FlowControlWindow.new(101)
+    match rem.split_fair(3) {
+        .Ok(child) => { assert child.available() == 33; child.close() },
+        .Err(_) => assert false,
+    }
+    match rem.split_fair(2) {
+        .Ok(child) => { assert child.available() == 34; child.close() },
+        .Err(_) => assert false,
+    }
+    match rem.split_fair(1) {
+        .Ok(child) => { assert child.available() == 34; child.close() },
+        .Err(_) => assert false,
+    }
+    assert rem.available() == 0
+    rem.close()
+    // Zero shares and a window too small to give every share a byte
+    // are refusals that change nothing -- no zero-credit stream is
+    // minted to starve silently.
+    let small = FlowControlWindow.new(2)
+    match small.split_fair(0) {
+        .Ok(child) => { child.close(); assert false },
+        .Err(e) => assert status_number(e.code) == 3,
+    }
+    assert small.available() == 2
+    match small.split_fair(3) {
+        .Ok(child) => { child.close(); assert false },
+        .Err(e) => assert status_number(e.code) == 8,
+    }
+    assert small.available() == 2
+    match small.split_fair(2) {
+        .Ok(child) => { assert child.available() == 1; child.close() },
+        .Err(_) => assert false,
+    }
+    small.close()
+    // A poisoned window cannot fair-split fresh credit out.
+    let poisoned = FlowControlWindow.new(10)
+    assert status_err_number(poisoned.consume(11)) == 8
+    match poisoned.split_fair(2) {
+        .Ok(child) => { child.close(); assert false },
+        .Err(e) => assert status_number(e.code) == 8,
+    }
+    poisoned.close()
+}
+
+test "negative: transport metadata smuggling rejected for user metadata" {
+    // Framing/routing/credential headers are transport-owned: user
+    // metadata carrying any of them is refused, however benign.
+    for key in ["content-type", "host", "te", "cookie", "set-cookie",
+            "proxy-authorization", "connection", "transfer-encoding",
+            "content-length", "user-agent", "cookie-bin",
+            "proxy_authorization", "content_type"] {
+        let pairs = Vec.new<(str, str)>()
+        pairs.push((key.clone(), "fake"))
+        assert err_text(validate_user_metadata(pairs)) != "OK"
+        assert err_text(encode_metadata(key, str_bytes("fake"))) != "OK"
+        assert is_transport_metadata_key(key)
+        assert is_sensitive_metadata_key(key)
+    }
+    assert is_transport_metadata_key("grpc-status")
+    assert !is_transport_metadata_key("authorization")
+    assert !is_transport_metadata_key("x-request-id")
+    // Authorization stays legal user metadata (the call credential).
+    let auth = Vec.new<(str, str)>()
+    auth.push(("authorization", "Bearer fake-token"))
+    assert err_text(validate_user_metadata(auth)) == "OK"
+    // Inbound blocks may carry transport keys once, never twice:
+    // cookie / proxy-authorization duplicates are sensitive.
+    let inbound = Vec.new<(str, str)>()
+    inbound.push(("content-type", "application/grpc"))
+    inbound.push(("te", "trailers"))
+    inbound.push(("cookie", "session=fake"))
+    inbound.push(("proxy-authorization", "Basic ZmFrZQ=="))
+    assert err_text(validate_metadata_pairs(inbound)) == "OK"
+    for key in ["cookie", "proxy-authorization", "set-cookie",
+            "content-type"] {
+        let dup = Vec.new<(str, str)>()
+        dup.push((key.clone(), "fake1"))
+        dup.push((key.clone(), "fake2"))
+        assert err_text(validate_metadata_pairs(dup)) != "OK"
+    }
+    // Cross-spelling duplicates count as the same sensitive key.
+    let mixed = Vec.new<(str, str)>()
+    mixed.push(("cookie", "a=fake1"))
+    mixed.push(("cookie-bin", "ZmFrZQ=="))
+    assert err_text(validate_metadata_pairs(mixed)) != "OK"
+    assert is_sensitive_metadata_key("proxy-authorization-bin")
+    assert is_sensitive_metadata_key("set_cookie")
+}
+
+test "negative: authorize empty scope needs explicit any-authenticated flag" {
+    let anon = Principal { subject: "", scopes: Vec.new<str>() }
+    assert status_err_number(authorize_method(.Some(anon.clone()),
+        "/pkg.Svc/Method", "")) == 16
+    assert status_err_number(authorize_method_any_authenticated(
+        .Some(anon), "/pkg.Svc/Method")) == 16
+    let blank = Principal { subject: "   ", scopes: Vec.new<str>() }
+    assert status_err_number(authorize_method_any_authenticated(
+        .Some(blank), "/pkg.Svc/Method")) == 16
+    // Real principal, no scopes: empty scope denies by default, grants
+    // only through the explicit flag / any-authenticated opt-in.
+    let user = Principal { subject: "fake-user", scopes: Vec.new<str>() }
+    assert status_err_number(authorize_method(.Some(user.clone()),
+        "/pkg.Svc/Method", "")) == 7
+    assert status_err_number(authorize_method_options(.Some(user.clone()),
+        "/pkg.Svc/Method", "", false)) == 7
+    assert status_err_number(authorize_method_options(.Some(user.clone()),
+        "/pkg.Svc/Method", "", true)) == 999
+    assert status_err_number(authorize_method_any_authenticated(
+        .Some(user.clone()), "/pkg.Svc/Method")) == 999
+    assert status_err_number(authorize_method_any_authenticated(
+        .None, "/pkg.Svc/Method")) == 16
+    // Reflection is never any-authenticated, even with the flag.
+    assert status_err_number(authorize_method_any_authenticated(
+        .Some(user.clone()),
+        "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo")) == 7
+    assert status_err_number(authorize_method_options(.Some(user.clone()),
+        "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo",
+        "", true)) == 7
+    // Edge-whitespace required scope never matches cleanly.
+    let scopes = Vec.new<str>()
+    scopes.push("admin")
+    let admin = Principal { subject: "fake-admin", scopes: scopes }
+    assert status_err_number(authorize_method(.Some(admin.clone()),
+        "/pkg.Svc/Method", " admin")) == 7
+    assert status_err_number(authorize_method(.Some(admin),
+        "/pkg.Svc/Method", "admin")) == 999
+    assert status_err_number(authorize_method(.Some(user),
+        "/pkg.Svc/Method", "admin")) == 7
+}
+
+test "negative: error messages generic and echo capped at 64" {
+    assert MAX_ERROR_ECHO_BYTES == 64
+    // Authorize errors never echo subject, scope, or method.
+    let principal = Principal { subject: "fake-subject-xyz",
+        scopes: Vec.new<str>() }
+    match authorize_method(.Some(principal), "/pkg.Svc/Delete",
+            "fake-admin-scope") {
+        .Err(s) => assert s.message == "permission denied",
+        .Ok(_) => assert false,
+    }
+    // A 100 kB key comes back as a bounded, sanitised echo.
+    let msg = err_text(encode_metadata(repeated_str("k", 100000),
+        str_bytes("v")))
+    assert msg.len() < 256
+    assert msg.contains("100000 bytes")
+    let big_pairs = Vec.new<(str, str)>()
+    big_pairs.push((repeated_str("k", 100000), "v"))
+    assert err_text(validate_metadata_pairs(big_pairs)).len() < 256
+    // Newlines in echoed input are sanitised (no log injection).
+    assert !err_text(parse_method_path(
+        "/pkg.Svc/Method\nfake-log-line")).contains("\n")
+    assert !err_text(decode_timeout_micros(
+        "1S\nfake-log-line")).contains("\n")
+    // Oversize host / encoding / grpc-status echoes are capped too.
+    match require_tls(repeated_str("h", 100000), false) {
+        .Err(s) => assert s.message.len() < 256,
+        .Ok(_) => assert false,
+    }
+    let accepted = Vec.new<str>()
+    accepted.push("gzip")
+    match check_frame_compression(true,
+            .Some(repeated_str("z", 100000)), accepted) {
+        .Err(s) => assert s.message.len() < 256,
+        .Ok(_) => assert false,
+    }
+    let bad_status = Vec.new<(str, str)>()
+    bad_status.push(("grpc-status", repeated_str("9", 100000)))
+    assert err_text(parse_status(bad_status)).len() < 256
+}
+
+test "negative r7: proxy framing browser challenge metadata is transport-owned" {
+    // Headers a proxy/transport/browser/auth layer owns: user metadata
+    // carrying them spoofs the client IP/host/proto a downstream authz
+    // check reads (forwarded family), the framing a hop applies
+    // (content-encoding), the route/method a transcoding hop dispatches
+    // (override/original-url), or the origin/challenge a browser hop
+    // trusts. Inbound they may appear once (a real proxy sets them),
+    // never twice across spellings.
+    for key in ["content-encoding", "accept-encoding", "forwarded",
+            "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto",
+            "x-forwarded-port", "x-forwarded-prefix", "x-forwarded-server",
+            "x-real-ip", "x-http-method-override", "x-method-override",
+            "x-original-url", "x-rewrite-url", "origin", "referer",
+            "www-authenticate", "proxy-authenticate"] {
+        assert is_transport_metadata_key(key)
+        assert is_sensitive_metadata_key(key)
+        let user = Vec.new<(str, str)>()
+        user.push((key.clone(), "fake"))
+        assert err_text(validate_user_metadata(user)) != "OK"
+        assert err_text(encode_metadata(key, str_bytes("fake"))) != "OK"
+        let single = Vec.new<(str, str)>()
+        single.push((key.clone(), "fake"))
+        assert err_text(validate_metadata_pairs(single)) == "OK"
+        let dup = Vec.new<(str, str)>()
+        dup.push((key.clone(), "fake1"))
+        dup.push((key.clone(), "fake2"))
+        assert err_text(validate_metadata_pairs(dup)) != "OK"
+    }
+    for key in ["x_forwarded_for", "forwarded-bin", "content_encoding",
+            "origin-bin", "x-real_ip"] {
+        assert is_transport_metadata_key(key)
+        let variant = Vec.new<(str, str)>()
+        variant.push((key.clone(), "fake"))
+        assert err_text(validate_metadata_pairs(variant)) != "OK"
+    }
+    // Credential headers application code legitimately sets once are
+    // sensitive, not transport-owned: duplicates are two credentials
+    // a hop could resolve differently, and variant spellings are
+    // refused, but a single canonical value stays legal user metadata.
+    for key in ["x-api-key", "api-key", "x-auth-token"] {
+        assert !is_transport_metadata_key(key)
+        assert is_sensitive_metadata_key(key)
+        let user = Vec.new<(str, str)>()
+        user.push((key.clone(), "fake"))
+        assert err_text(validate_user_metadata(user)) == "OK"
+        let dup = Vec.new<(str, str)>()
+        dup.push((key.clone(), "fake1"))
+        dup.push((key.clone(), "fake2"))
+        assert err_text(validate_metadata_pairs(dup)) != "OK"
+    }
+    let variant = Vec.new<(str, str)>()
+    variant.push(("x_api_key", "fake"))
+    assert err_text(validate_metadata_pairs(variant)) != "OK"
+    assert err_text(encode_metadata("x_api_key", str_bytes("fake"))) != "OK"
+    // Ordinary multi-value metadata is untouched.
+    let ordinary = Vec.new<(str, str)>()
+    ordinary.push(("x-request-id", "fake1"))
+    ordinary.push(("x-request-id", "fake2"))
+    assert err_text(validate_metadata_pairs(ordinary)) == "OK"
+}
+
+test "negative r7: channelz disclosure is never any-authenticated" {
+    let reader = Principal { subject: "fake-user",
+        scopes: Vec.new<str>() }
+    // Channelz discloses channels, subchannels, sockets, and peer
+    // addresses: like reflection it needs an explicit scope, and the
+    // whole service is gated, including methods added later.
+    for method in ["/grpc.channelz.v1.Channelz/GetTopChannels",
+            "/grpc.channelz.v1.Channelz/GetServers",
+            "/grpc.channelz.v1.Channelz/GetSocket",
+            "/grpc.channelz.v1.Channelz/GetFutureThing"] {
+        assert status_err_number(authorize_method_any_authenticated(
+            .Some(reader.clone()), method)) == 7
+        assert status_err_number(authorize_method_options(
+            .Some(reader.clone()), method, "", true)) == 7
+        assert status_err_number(authorize_method(
+            .Some(reader.clone()), method, "admin")) == 7
+    }
+    let admin_scopes = Vec.new<str>()
+    admin_scopes.push("admin")
+    let admin = Principal { subject: "fake-ops", scopes: admin_scopes }
+    assert status_err_number(authorize_method(.Some(admin),
+        "/grpc.channelz.v1.Channelz/GetServers", "admin")) == 999
+    assert status_err_number(authorize_method_any_authenticated(
+        .Some(reader), "/pkg.Svc/Get")) == 999
+    assert is_channelz_method("/grpc.channelz.v1.Channelz/GetServers")
+    assert !is_channelz_method("/grpc.channelz.v1.Channelz/")
+    assert !is_channelz_method("/grpc.channelz.v1.Channelz/Get/Servers")
+    assert !is_channelz_method("/pkg.Channelz/GetServers")
+}
+
+test "negative r7: trailer encode refuses transport and reserved pairs" {
+    // A gRPC-Web trailer frame is merged into HTTP trailers/headers
+    // by gateways: emitting content-length, set-cookie, a forwarded
+    // identity, another grpc-* control key, or a credential there is
+    // trailer smuggling this side must not manufacture, even though
+    // the same key may arrive once in an inbound header block.
+    for key in ["content-length", "content-type", "host", "te",
+            "connection", "transfer-encoding", "cookie", "set-cookie",
+            "x-forwarded-for", "origin", "grpc-timeout",
+            "grpc-encoding", "authorization"] {
+        let pairs = Vec.new<(str, str)>()
+        pairs.push(("grpc-status", "5"))
+        pairs.push((key.clone(), "fake"))
+        assert err_text(encode_grpc_web_trailer_payload(pairs)) != "OK"
+    }
+    // Status, message, and ordinary custom trailers still encode.
+    let good = Vec.new<(str, str)>()
+    good.push(("grpc-status", "5"))
+    good.push(("grpc-message", "gone"))
+    good.push(("x-note", "hi"))
+    match encode_grpc_web_trailer_payload(good) {
+        .Ok(payload) => match parse_grpc_web_status(payload) {
+            .Ok(status) => assert status_number(status.code) == 5
+                && status.message == "gone",
+            .Err(_) => assert false,
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "negative r7: proto error echo capped and sanitised" {
+    // The documented error-echo cap covers schema input too: a huge
+    // token, integer literal, or declaration name must not amplify
+    // into the error, and a decoded newline in a string value must
+    // not inject a log line through validate_proto.
+    let nines = repeated_str("9", 100000)
+    let huge_int = "message M { string x = ${nines}; }"
+    assert err_text(parse_proto(huge_int)).len() < 256
+    let a100k = repeated_str("a", 100000)
+    let huge_ident = "${a100k} { }"
+    let ident_err = err_text(parse_proto(huge_ident))
+    assert ident_err.len() < 256
+    assert ident_err.contains("100000 bytes")
+    let b100k = repeated_str("b", 100000)
+    let huge_name = "message ${b100k} { string x = 1;"
+    assert err_text(parse_proto(huge_name)).len() < 256
+    let bad_syntax = "syntax = \"${a100k}\\nfake-log-line\";"
+    match parse_proto(bad_syntax) {
+        .Ok(file) => {
+            let problems = validate_proto(file)
+            assert problems.len() == 1
+            assert problems[0].len() < 256
+            assert !problems[0].contains("\n")
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "negative r7: duplicate grpc-encoding metadata is not first-wins" {
+    let accepted = Vec.new<str>()
+    accepted.push("gzip")
+    // One canonical negotiated encoding still passes, compressed or not.
+    let good = Vec.new<(str, str)>()
+    good.push(("grpc-encoding", "gzip"))
+    assert status_err_number(check_frame_compression_from_metadata(
+        true, good.clone(), accepted.clone())) == 999
+    assert status_err_number(check_frame_compression_from_metadata(
+        false, good, accepted.clone())) == 999
+    // Duplicate values, in any casing, are refused rather than
+    // resolved first- or last-wins -- even on an uncompressed frame,
+    // because the stream negotiation itself is ambiguous.
+    let dup = Vec.new<(str, str)>()
+    dup.push(("grpc-encoding", "gzip"))
+    dup.push(("Grpc-Encoding", "identity"))
+    assert status_err_number(check_frame_compression_from_metadata(
+        true, dup.clone(), accepted.clone())) == 12
+    assert status_err_number(check_frame_compression_from_metadata(
+        false, dup, accepted.clone())) == 12
+    // Variant spellings next to (or instead of) the real key refuse.
+    for variant_key in ["grpc_encoding", "grpc-encoding-bin",
+            "grpc.encoding"] {
+        let variant = Vec.new<(str, str)>()
+        variant.push(("grpc-encoding", "gzip"))
+        variant.push((variant_key.clone(), "identity"))
+        assert status_err_number(check_frame_compression_from_metadata(
+            true, variant, accepted.clone())) == 12
+    }
+    // A value the metadata gate would refuse is not negotiated here.
+    let padded = Vec.new<(str, str)>()
+    padded.push(("grpc-encoding", " gzip"))
+    assert status_err_number(check_frame_compression_from_metadata(
+        true, padded, accepted.clone())) == 12
+    // No encoding metadata: compressed refuses, plain passes.
+    let none = Vec.new<(str, str)>()
+    assert status_err_number(check_frame_compression_from_metadata(
+        true, none.clone(), accepted.clone())) == 12
+    assert status_err_number(check_frame_compression_from_metadata(
+        false, none, accepted)) == 999
+}
+
+test "audit: proto nesting recursion is bounded" {
+    let deep = "".clone()
+    let i: u64 = 0
+    loop {
+        if i >= 150 { break }
+        deep.push("message M${i} { ")
+        i = i + 1
+    }
+    let j: u64 = 0
+    loop {
+        if j >= 150 { break }
+        deep.push("}")
+        j = j + 1
+    }
+    assert err_text(parse_proto(deep)) != "OK"
+    // Ordinary nesting still parses.
+    assert err_text(parse_proto(
+        "message A { message B { message C { string x = 1; } } }")) == "OK"
+}
+
+test "audit: non-ascii keys and field names do not panic" {
+    // Peer-controlled metadata keys with multi-byte characters go
+    // through ascii_lower / family normalisation on every lookup.
+    let pairs = Vec.new<(str, str)>()
+    pairs.push(("x-café", "v"))
+    pairs.push(("Authorization", "Bearer abc"))
+    assert header_value(pairs, "x-café") is .Some(_)
+    assert err_text(validate_metadata_pairs(pairs)) != "OK"
+    assert json_name_for("café_name") == "caféName"
+    assert grpc_message_encode("café") == "caf%C3%A9"
+}
+
+test "audit: proto string escapes are not silently dropped" {
+    assert err_text(parse_proto(
+        "message M { string x = 1 [default = \"\\xff\"]; }")) != "OK"
+    assert err_text(parse_proto(
+        "message M { string x = 1 [default = \"\\377\"]; }")) != "OK"
+    assert err_text(parse_proto(
+        "message M { string x = 1 [default = \"café\"]; }")) == "OK"
 }

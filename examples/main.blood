@@ -61,6 +61,33 @@ service Orders {
         },
     }
 
+    // Round-5 gates: reflection needs an explicit admin scope, a
+    // retry is budgeted (attempts, idempotence, backoff, deadline),
+    // and inbound bytes are charged against the flow-control window
+    // before they are buffered.
+    let admin_scopes = Vec.new<str>()
+    admin_scopes.push("admin")
+    let admin = Principal { subject: "ops-1", scopes: admin_scopes }
+    let reflection = "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo"
+    std.sys.Stdio.write_out(
+        "reflection is sensitive: ${is_reflection_method(reflection)}, admin authorised: ${match authorize_method(.Some(admin), reflection, "admin") { .Ok(_) => true, .Err(_) => false }}\n")?
+    let retry = RetryBudget.default()
+    let call_deadline = Deadline.from_timeout(0, 10000000, 10000000)
+    let retry_line = match retry.authorize_retry(
+            GrpcStatus.new(.Unavailable, "down"), true, call_deadline, 0) {
+        .Ok(backoff) => "retry authorised after ${backoff}us backoff, ${retry.attempts_remaining()} attempts left\n",
+        .Err(status) => "retry refused: ${status.message}\n",
+    }
+    retry.close()
+    std.sys.Stdio.write_out(retry_line)?
+    let window = FlowControlWindow.default()
+    let window_line = match window.consume(frame.len()) {
+        .Ok(_) => "flow-control window after frame: ${window.available()} bytes\n",
+        .Err(status) => "flow-control error: ${status.message}\n",
+    }
+    window.close()
+    std.sys.Stdio.write_out(window_line)?
+
     for pair in status_trailers(GrpcStatus.ok()) {
         std.sys.Stdio.write_out("trailer ${pair.0}: ${pair.1}\n")?
     }

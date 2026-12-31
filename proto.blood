@@ -257,11 +257,18 @@ fn scan_string(source: str, start: u64) -> Result<(str, u64), str> {
                             break .Err("invalid \\x escape in string literal")
                         } else {
                             let h2 = if i + 3 < n { hex_value(source.byte(i + 3)) } else { -1 }
-                            if h2 >= 0 {
-                                push_byte_str(mut out, (h1 * 16 + h2).to_u8())
+                            let esc_value = if h2 >= 0 { h1 * 16 + h2 } else { h1 }
+                            if esc_value >= 128 {
+                                // A lone high byte is not valid
+                                // UTF-8 text; dropping it silently
+                                // (the old push_byte_str behaviour)
+                                // rewrote the literal.
+                                break .Err("\\x escape is not valid UTF-8 in string literal")
+                            } else if h2 >= 0 {
+                                push_byte_str(mut out, esc_value.to_u8())
                                 continue(i + 4)
                             } else {
-                                push_byte_str(mut out, h1.to_u8())
+                                push_byte_str(mut out, esc_value.to_u8())
                                 continue(i + 3)
                             }
                         }
@@ -273,6 +280,9 @@ fn scan_string(source: str, start: u64) -> Result<(str, u64), str> {
                             } else {
                                 break (j, val)
                             }
+                        }
+                        if (scanned.1 & 255) >= 128 {
+                            break .Err("octal escape is not valid UTF-8 in string literal")
                         }
                         push_byte_str(mut out, (scanned.1 & 255).to_u8())
                         continue(scanned.0)
@@ -337,12 +347,17 @@ fn Parser.at_ident(p: Parser, s: str) -> bool {
     t.kind == "ident" && t.text == s
 }
 
+// Error echo is capped/sanitised like every other caller-input echo
+// in this package (error_echo, MAX_ERROR_ECHO_BYTES): a schema is
+// untrusted input when it arrives via reflection or upload, and a
+// 100 kB token or a decoded newline in a string value must not
+// amplify into, or inject a line into, the error a caller logs.
 fn Parser.error(p: Parser, message: str) -> str {
     let t = p.peek()
     if t.kind == "eof" {
         "${message} at end of input (line ${t.line})"
     } else {
-        "${message} at ${t.line}:${t.col}, near \"${t.text}\""
+        "${message} at ${t.line}:${t.col}, near \"${error_echo(t.text)}\""
     }
 }
 
@@ -422,9 +437,9 @@ fn parse_int_literal(text: str) -> Result<i64, str> {
             } else {
                 let v = hex_value(rest.byte(i))
                 if v < 0 {
-                    break .Err("invalid integer literal \"${text}\"")
+                    break .Err("invalid integer literal \"${error_echo(text)}\"")
                 } else if acc > 576460752303423487 {
-                    break .Err("integer literal \"${text}\" is too large")
+                    break .Err("integer literal \"${error_echo(text)}\" is too large")
                 } else {
                     continue(i + 1, acc * 16 + v)
                 }
@@ -432,8 +447,8 @@ fn parse_int_literal(text: str) -> Result<i64, str> {
         }
     } else {
         try { .Ok(std.num.parse_i64(text)?) }
-            catch { std.Malformed { .. } => .Err("invalid integer literal \"${text}\""),
-                    std.Overflow {} => .Err("integer literal \"${text}\" is too large") }
+            catch { std.Malformed { .. } => .Err("invalid integer literal \"${error_echo(text)}\""),
+                    std.Overflow {} => .Err("integer literal \"${error_echo(text)}\" is too large") }
     }
 }
 
@@ -828,7 +843,7 @@ fn parse_enum(mut p: Parser) -> Result<ProtoEnum, str> {
             p.advance()
             break .Ok(result.clone())
         } else if p.at_eof() {
-            break .Err(p.error("unterminated enum ${result.name}"))
+            break .Err(p.error("unterminated enum ${error_echo(result.name)}"))
         } else if p.at_symbol(";") {
             p.advance()
             continue
@@ -877,7 +892,19 @@ fn parse_enum(mut p: Parser) -> Result<ProtoEnum, str> {
     }
 }
 
+// Nested-message depth cap, matching protobuf's recursion limit:
+// a hostile .proto ("message A { message B { message C { ...")
+/// must be an error, not a stack overflow.
+const MAX_PROTO_NESTING: u64 = 100
+
 fn parse_message(mut p: Parser) -> Result<ProtoMessage, str> {
+    parse_message_depth(mut p, 1)
+}
+
+fn parse_message_depth(mut p: Parser, depth: u64) -> Result<ProtoMessage, str> {
+    if depth > MAX_PROTO_NESTING {
+        return .Err(p.error("message nesting exceeds the limit of ${MAX_PROTO_NESTING}"))
+    }
     p.advance()
     let name = match p.expect_ident() {
         .Ok(v) => v.clone(),
@@ -901,12 +928,12 @@ fn parse_message(mut p: Parser) -> Result<ProtoMessage, str> {
             p.advance()
             break .Ok(result.clone())
         } else if p.at_eof() {
-            break .Err(p.error("unterminated message ${result.name}"))
+            break .Err(p.error("unterminated message ${error_echo(result.name)}"))
         } else if p.at_symbol(";") {
             p.advance()
             continue
         } else if p.at_ident("message") {
-            match parse_message(mut p) {
+            match parse_message_depth(mut p, depth + 1) {
                 .Ok(inner) => {
                     result.messages.push(inner)
                     continue
@@ -958,7 +985,7 @@ fn parse_message(mut p: Parser) -> Result<ProtoMessage, str> {
                     p.advance()
                     break .Ok(())
                 } else if p.at_eof() {
-                    break .Err(p.error("unterminated oneof ${oneof_name}"))
+                    break .Err(p.error("unterminated oneof ${error_echo(oneof_name)}"))
                 } else if p.at_symbol(";") {
                     p.advance()
                     continue
@@ -1044,7 +1071,7 @@ fn parse_service(mut p: Parser) -> Result<ProtoService, str> {
             p.advance()
             break .Ok(result.clone())
         } else if p.at_eof() {
-            break .Err(p.error("unterminated service ${result.name}"))
+            break .Err(p.error("unterminated service ${error_echo(result.name)}"))
         } else if p.at_symbol(";") {
             p.advance()
             continue
@@ -1067,7 +1094,7 @@ fn parse_service(mut p: Parser) -> Result<ProtoService, str> {
                 .Err(m) => break .Err(m.clone()),
             }
             if !p.at_ident("returns") {
-                break .Err(p.error("expected 'returns' in rpc ${method_name}"))
+                break .Err(p.error("expected 'returns' in rpc ${error_echo(method_name)}"))
             }
             p.advance()
             let response = match parse_rpc_type(mut p) {
@@ -1275,19 +1302,27 @@ pub fn effective_packed(field: ProtoField, syntax: str) -> bool {
 
 /// The default JSON name for a field: snake_case becomes camelCase.
 pub fn json_name_for(field_name: str) -> str {
+    // Verbatim runs between '_' / capitalised letters (ASCII
+    // boundaries only), so a non-ASCII field name cannot panic
+    // inside a multi-byte character.
     let out = ""
+    let start: u64 = 0
     loop (i: u64 = 0, capitalize_next: bool = false) {
         if i >= field_name.len() {
+            out.push(field_name[start..field_name.len()])
             break out.clone()
         } else {
             let b = field_name.byte(i)
             if b == 95 {
+                out.push(field_name[start..i])
+                start = i + 1
                 continue(i + 1, true)
             } else if capitalize_next && b >= 97 && b <= 122 {
+                out.push(field_name[start..i])
                 push_byte_str(mut out, b - 32)
+                start = i + 1
                 continue(i + 1, false)
             } else {
-                out.push(field_name[i..i + 1])
                 continue(i + 1, false)
             }
         }
@@ -1394,33 +1429,42 @@ pub fn dispatch_table(file: ProtoFile) -> Vec<(str, str, str, str)> {
 // ---------- validation ----------
 
 fn validate_message(message: ProtoMessage, syntax: str, mut problems: Vec<str>) {
+    validate_message_depth(message, syntax, mut problems, 1)
+}
+
+fn validate_message_depth(message: ProtoMessage, syntax: str,
+        mut problems: Vec<str>, depth: u64) {
+    if depth > MAX_PROTO_NESTING {
+        problems.push("message ${error_echo(message.name)}: nesting exceeds the limit of ${MAX_PROTO_NESTING}")
+        return
+    }
     let seen_numbers = Vec.new<u64>()
     let seen_names = Vec.new<str>()
     let seen_json = Vec.new<str>()
     for field in message.fields {
         if !valid_field_number(field.number) {
-            problems.push("message ${message.name}: field ${field.name} has invalid number ${field.number}")
+            problems.push("message ${error_echo(message.name)}: field ${error_echo(field.name)} has invalid number ${field.number}")
         }
         if seen_numbers.contains(field.number) {
-            problems.push("message ${message.name}: duplicate field number ${field.number}")
+            problems.push("message ${error_echo(message.name)}: duplicate field number ${field.number}")
         }
         seen_numbers.push(field.number)
         if seen_names.contains(field.name) {
-            problems.push("message ${message.name}: duplicate field name ${field.name}")
+            problems.push("message ${error_echo(message.name)}: duplicate field name ${error_echo(field.name)}")
         }
         seen_names.push(field.name.clone())
         let json = field_json_name(field)
         if seen_json.contains(json) {
-            problems.push("message ${message.name}: duplicate json_name ${json}")
+            problems.push("message ${error_echo(message.name)}: duplicate json_name ${error_echo(json)}")
         }
         seen_json.push(json)
         for range in message.reserved_ranges {
             if field.number >= range.0 && field.number <= range.1 {
-                problems.push("message ${message.name}: field ${field.name} uses reserved number ${field.number}")
+                problems.push("message ${error_echo(message.name)}: field ${error_echo(field.name)} uses reserved number ${field.number}")
             }
         }
         if message.reserved_names.contains(field.name) {
-            problems.push("message ${message.name}: field name ${field.name} is reserved")
+            problems.push("message ${error_echo(message.name)}: field name ${error_echo(field.name)} is reserved")
         }
         if field.type_name == "map" {
             let key_ok = field.map_key == "int32" || field.map_key == "int64"
@@ -1430,15 +1474,15 @@ fn validate_message(message: ProtoMessage, syntax: str, mut problems: Vec<str>) 
                 || field.map_key == "sfixed32" || field.map_key == "sfixed64"
                 || field.map_key == "bool" || field.map_key == "string"
             if !key_ok {
-                problems.push("message ${message.name}: map field ${field.name} has invalid key type ${field.map_key}")
+                problems.push("message ${error_echo(message.name)}: map field ${error_echo(field.name)} has invalid key type ${error_echo(field.map_key)}")
             }
         }
         if syntax == "proto3" && field.label == "required" {
-            problems.push("message ${message.name}: field ${field.name} uses required, which proto3 removed")
+            problems.push("message ${error_echo(message.name)}: field ${error_echo(field.name)} uses required, which proto3 removed")
         }
     }
     for inner in message.messages {
-        validate_message(inner, syntax, mut problems)
+        validate_message_depth(inner, syntax, mut problems, depth + 1)
     }
     for en in message.enums {
         validate_enum(en, syntax, mut problems)
@@ -1447,7 +1491,7 @@ fn validate_message(message: ProtoMessage, syntax: str, mut problems: Vec<str>) 
 
 fn validate_enum(en: ProtoEnum, syntax: str, mut problems: Vec<str>) {
     if syntax == "proto3" && !en.values.is_empty() && en.values[0].number != 0 {
-        problems.push("enum ${en.name}: first value must be zero in proto3")
+        problems.push("enum ${error_echo(en.name)}: first value must be zero in proto3")
     }
     let allow_alias = match option_value(en.options, "allow_alias") {
         .Some(v) => v == "true",
@@ -1457,19 +1501,19 @@ fn validate_enum(en: ProtoEnum, syntax: str, mut problems: Vec<str>) {
     let seen_numbers = Vec.new<i64>()
     for value in en.values {
         if seen_names.contains(value.name) {
-            problems.push("enum ${en.name}: duplicate value name ${value.name}")
+            problems.push("enum ${error_echo(en.name)}: duplicate value name ${error_echo(value.name)}")
         }
         seen_names.push(value.name.clone())
         if !allow_alias && seen_numbers.contains(value.number) {
-            problems.push("enum ${en.name}: duplicate value number ${value.number} (set allow_alias to permit)")
+            problems.push("enum ${error_echo(en.name)}: duplicate value number ${value.number} (set allow_alias to permit)")
         }
         seen_numbers.push(value.number)
         if en.reserved_names.contains(value.name) {
-            problems.push("enum ${en.name}: value name ${value.name} is reserved")
+            problems.push("enum ${error_echo(en.name)}: value name ${error_echo(value.name)} is reserved")
         }
         for range in en.reserved_ranges {
             if value.number >= range.0 && value.number <= range.1 {
-                problems.push("enum ${en.name}: value ${value.name} uses reserved number ${value.number}")
+                problems.push("enum ${error_echo(en.name)}: value ${error_echo(value.name)} uses reserved number ${value.number}")
             }
         }
     }
@@ -1481,33 +1525,33 @@ fn validate_enum(en: ProtoEnum, syntax: str, mut problems: Vec<str>) {
 pub fn validate_proto(file: ProtoFile) -> Vec<str> {
     let problems = Vec.new<str>()
     if file.syntax != "" && file.syntax != "proto2" && file.syntax != "proto3" {
-        problems.push("unknown syntax \"${file.syntax}\" (expected proto2 or proto3)")
+        problems.push("unknown syntax \"${error_echo(file.syntax)}\" (expected proto2 or proto3)")
     }
     let syntax = if file.syntax.is_empty() { "proto2" } else { file.syntax.clone() }
     let top_names = Vec.new<str>()
     for message in file.messages {
         if top_names.contains(message.name) {
-            problems.push("duplicate top-level name ${message.name}")
+            problems.push("duplicate top-level name ${error_echo(message.name)}")
         }
         top_names.push(message.name.clone())
         validate_message(message, syntax, mut problems)
     }
     for en in file.enums {
         if top_names.contains(en.name) {
-            problems.push("duplicate top-level name ${en.name}")
+            problems.push("duplicate top-level name ${error_echo(en.name)}")
         }
         top_names.push(en.name.clone())
         validate_enum(en, syntax, mut problems)
     }
     for svc in file.services {
         if top_names.contains(svc.name) {
-            problems.push("duplicate top-level name ${svc.name}")
+            problems.push("duplicate top-level name ${error_echo(svc.name)}")
         }
         top_names.push(svc.name.clone())
         let method_names = Vec.new<str>()
         for method in svc.methods {
             if method_names.contains(method.name) {
-                problems.push("service ${svc.name}: duplicate method ${method.name}")
+                problems.push("service ${error_echo(svc.name)}: duplicate method ${error_echo(method.name)}")
             }
             method_names.push(method.name.clone())
         }
