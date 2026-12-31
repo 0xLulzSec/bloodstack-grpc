@@ -14,7 +14,7 @@ finish every call.
 | `proto.blood` | `.proto` parser (messages, enums, services, maps, oneofs, reserved ranges, options, streaming rpc) plus schema validation and a dispatch table |
 | `grpc.blood` | Length-prefixed message frames, an incremental frame decoder, all 17 status codes, trailers, metadata rules, `grpc-timeout` values, method paths, and Timestamp/Duration shapes |
 | `main.blood` | Runnable example: parse a schema, encode a message, frame it, decode it back |
-| `tests.blood` | 101 tests built on published encoding vectors, including negative hardening tests |
+| `tests.blood` | 109 tests built on published encoding vectors, including negative hardening tests |
 
 ## Install
 
@@ -219,7 +219,11 @@ parses; groups are an error.
   `GrpcWebTextDecoder` (text chunks may split a base64 quantum
   anywhere, including inside padding; at most 3 chars buffered,
   total decoded size capped, `finish()` flushes a final unpadded
-  partial quantum). Every incremental decoder also carries an
+  partial quantum). `finish()` on both frame decoders refuses a truncated/undrained
+  stream (and, for gRPC-Web, one that ended without its trailer)
+  instead of letting `close()` read as a clean end; a whole
+  gRPC-Web body with no trailer frame is likewise refused. Every
+  incremental decoder also carries an
   aggregate per-stream budget by default (16,384 messages / 64 MiB
   payload, the `StreamBudget` defaults): per-message caps alone let
   a peer send individually legal frames forever, so the bound is a
@@ -243,6 +247,10 @@ parses; groups are an error.
   responses that carry no trailers, and `grpc_status_to_http_status`
   is the google.rpc reverse table for serving a status over plain
   HTTP (deliberately not the inverse: several codes share a 400).
+  `parse_status` also validates `grpc-status-details-bin` (one
+  canonical strict-base64 value; garbage/duplicate/variant details
+  are a second status payload), and `grpc_message_decode` itself
+  caps its input at the metadata value limit.
   `status_trailers_checked` refuses a message its own parser would
   refuse (NUL, oversize once percent-encoded) instead of truncating
   it, and leading/trailing spaces in a message are percent-encoded
@@ -276,7 +284,12 @@ parses; groups are an error.
   (`content-type`, `host`, `te`, `cookie`, `set-cookie`,
   `proxy-authorization`, `connection`, `content-encoding`, the
   proxy-trust `forwarded` / `x-forwarded-*` / `x-real-ip` /
-  method-override / original-url family, browser-owned `origin` /
+  method-override / original-url family plus its residual spellings
+  (bare `x-forwarded`, CDN client-IP and original-host headers),
+  HTTP/2 pseudo-headers (`:method` / `:path` / `:scheme` /
+  `:authority` / `:status`), `x-envoy-*` mesh-internal keys,
+  response/security headers (`access-control-*`, `cache-control`,
+  `location`, CSP/HSTS and friends), browser-owned `origin` /
   `referer`, auth challenges, and the other
   `is_transport_metadata_key` headers -- user metadata carrying them
   is header smuggling, e.g. a spoofed client IP for a downstream
@@ -307,7 +320,14 @@ parses; groups are an error.
   every segment as a proto identifier, so spaces, `%2F`, `..`, and
   empty segments cannot reach a transport that normalises differently;
   `is_grpc_content_type` / `is_grpc_web_content_type` are exact
-  allowlists (`+proto`, `+json`, gRPC-Web text variants), not prefixes.
+  allowlists (`+proto`, `+json`, gRPC-Web text variants), not
+  prefixes, and never trim edge whitespace into acceptance;
+  `check_content_type_from_metadata` / `check_te_from_metadata`
+  read those two transport headers from a metadata block without
+  first-wins (missing/duplicate/variant content-type, or a `te`
+  that is not exactly one `trailers`, is UNIMPLEMENTED). Trace
+  context (`traceparent`, `x-b3-*`, ...) may propagate once as
+  user metadata, but duplicates are refused like credentials.
 - **Deadlines.** `grpc-timeout` encode/decode across all six units in
   strict canonical form, plus a `Deadline` type on the caller's
   monotonic microsecond clock: `Deadline.from_header` clamps a
@@ -434,7 +454,7 @@ require TLS for every non-loopback peer (`require_tls`).
 
 ```bash
 blood check
-blood test    # 104 tests, vectors from the protobuf encoding guide
+blood test    # 109 tests, vectors from the protobuf encoding guide
 cd examples && blood run     # example program
 ```
 

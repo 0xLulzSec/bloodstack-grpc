@@ -3345,3 +3345,227 @@ test "audit: proto string escapes are not silently dropped" {
     assert err_text(parse_proto(
         "message M { string x = 1 [default = \"café\"]; }")) == "OK"
 }
+
+test "negative r8: residual transport families and trace duplicates" {
+    // Pseudo-headers are the transport's request line; the CDN
+    // client-ip / original-host spellings spoof the same client
+    // identity as x-forwarded-*; x-envoy-* is mesh-internal; and
+    // response/security headers in user metadata or a trailer frame
+    // widen CORS / redirect / weaken browser posture when a gateway
+    // merges them into HTTP headers.
+    for key in [":method", ":path", ":scheme", ":authority", ":status"] {
+        assert is_transport_metadata_key(key)
+        assert is_sensitive_metadata_key(key)
+        let user = Vec.new<(str, str)>()
+        user.push((key.clone(), "fake"))
+        assert err_text(validate_user_metadata(user)) != "OK"
+        assert err_text(encode_metadata(key, str_bytes("fake"))) != "OK"
+    }
+    for key in ["x-forwarded", "cf-connecting-ip", "true-client-ip",
+            "x-client-ip", "x-cluster-client-ip", "fastly-client-ip",
+            "x-original-host", "x-host", "referrer", "accept", "via",
+            "x-envoy-original-path", "x-envoy-peer-metadata",
+            "access-control-allow-origin",
+            "access-control-allow-credentials", "cache-control",
+            "location", "content-security-policy",
+            "strict-transport-security", "x-frame-options",
+            "x-content-type-options", "referrer-policy",
+            "permissions-policy", "cross-origin-opener-policy"] {
+        assert is_transport_metadata_key(key)
+        assert is_sensitive_metadata_key(key)
+        let user = Vec.new<(str, str)>()
+        user.push((key.clone(), "fake"))
+        assert err_text(validate_user_metadata(user)) != "OK"
+        assert err_text(encode_metadata(key, str_bytes("fake"))) != "OK"
+        // Inbound a real hop may set it once, never twice.
+        let single = Vec.new<(str, str)>()
+        single.push((key.clone(), "fake"))
+        assert err_text(validate_metadata_pairs(single)) == "OK"
+        let dup = Vec.new<(str, str)>()
+        dup.push((key.clone(), "fake"))
+        dup.push((key.clone(), "fake2"))
+        assert err_text(validate_metadata_pairs(dup)) != "OK"
+        // And this side never emits it in a trailer frame.
+        let trailer = Vec.new<(str, str)>()
+        trailer.push(("grpc-status", "0"))
+        trailer.push((key.clone(), "fake"))
+        assert err_text(encode_grpc_web_trailer_payload(trailer)) != "OK"
+    }
+    // Trace context propagates once legitimately, but duplicates and
+    // variant spellings are two trace identities: refused.
+    for key in ["traceparent", "tracestate", "x-amzn-trace-id",
+            "x-b3-traceid", "x-b3-spanid"] {
+        assert !is_transport_metadata_key(key)
+        assert is_sensitive_metadata_key(key)
+        let single = Vec.new<(str, str)>()
+        single.push((key.clone(), "fake"))
+        assert err_text(validate_user_metadata(single)) == "OK"
+        let dup = Vec.new<(str, str)>()
+        dup.push((key.clone(), "fake"))
+        dup.push((key.clone(), "fake2"))
+        assert err_text(validate_metadata_pairs(dup)) != "OK"
+    }
+    let variant = Vec.new<(str, str)>()
+    variant.push(("traceparent-bin", "fake"))
+    assert err_text(validate_metadata_pairs(variant)) != "OK"
+}
+
+test "negative r8: content-type and te gates from metadata, no trim" {
+    // Edge whitespace is a value the metadata gate refuses; the
+    // content-type and loopback checks must refuse it too instead
+    // of trimming it into an accepted routing/TLS decision.
+    assert is_grpc_content_type("application/grpc; charset=utf-8")
+    assert !is_grpc_content_type(" application/grpc")
+    assert !is_grpc_content_type("application/grpc ")
+    assert !is_grpc_content_type("application/grpc\t")
+    assert !is_grpc_web_content_type("application/grpc-web ")
+    assert !is_loopback_host(" localhost ")
+    assert status_err_number(require_tls(" localhost ", false)) == 16
+    assert status_err_number(require_tls("localhost", false)) == 999
+    // Exactly one canonical gRPC content-type, native or web.
+    let good = Vec.new<(str, str)>()
+    good.push(("content-type", "application/grpc+proto"))
+    assert status_err_number(check_content_type_from_metadata(
+        good.clone(), false)) == 999
+    assert status_err_number(check_content_type_from_metadata(
+        good, true)) == 12
+    let web = Vec.new<(str, str)>()
+    web.push(("content-type", "application/grpc-web-text"))
+    assert status_err_number(check_content_type_from_metadata(
+        web, true)) == 999
+    let missing = Vec.new<(str, str)>()
+    assert status_err_number(check_content_type_from_metadata(
+        missing, false)) == 12
+    let dup = Vec.new<(str, str)>()
+    dup.push(("content-type", "application/grpc"))
+    dup.push(("Content-Type", "application/json"))
+    assert status_err_number(check_content_type_from_metadata(
+        dup, false)) == 12
+    for variant_key in ["content_type", "content-type-bin",
+            "content.type"] {
+        let variant = Vec.new<(str, str)>()
+        variant.push(("content-type", "application/grpc"))
+        variant.push((variant_key.clone(), "application/json"))
+        assert status_err_number(check_content_type_from_metadata(
+            variant, false)) == 12
+    }
+    let padded = Vec.new<(str, str)>()
+    padded.push(("content-type", " application/grpc"))
+    assert status_err_number(check_content_type_from_metadata(
+        padded, false)) == 12
+    // te: absent or exactly one "trailers"; anything else refuses.
+    let no_te = Vec.new<(str, str)>()
+    assert status_err_number(check_te_from_metadata(no_te)) == 999
+    let trailers = Vec.new<(str, str)>()
+    trailers.push(("te", "trailers"))
+    assert status_err_number(check_te_from_metadata(trailers)) == 999
+    for bad_value in ["gzip", "trailers, deflate", " trailers", ""] {
+        let bad = Vec.new<(str, str)>()
+        bad.push(("te", bad_value.clone()))
+        assert status_err_number(check_te_from_metadata(bad)) == 12
+    }
+    let dup_te = Vec.new<(str, str)>()
+    dup_te.push(("te", "trailers"))
+    dup_te.push(("te", "gzip"))
+    assert status_err_number(check_te_from_metadata(dup_te)) == 12
+    let variant_te = Vec.new<(str, str)>()
+    variant_te.push(("te-bin", "trailers"))
+    assert status_err_number(check_te_from_metadata(variant_te)) == 12
+}
+
+test "negative r8: grpc-message decode is size-capped standalone" {
+    // parse_status and the metadata gate cap grpc-message at
+    // MAX_METADATA_VALUE_BYTES; a standalone decode must not be an
+    // unbounded peer-controlled allocation past that cap.
+    let at_cap = repeated_str("a", MAX_METADATA_VALUE_BYTES)
+    assert err_text(grpc_message_decode(at_cap)) == "OK"
+    let over_cap = repeated_str("a", MAX_METADATA_VALUE_BYTES + 1)
+    assert err_text(grpc_message_decode(over_cap.clone())) != "OK"
+    assert err_text(status_trailers_checked(
+        GrpcStatus.new(.Internal, over_cap))) != "OK"
+    assert err_text(status_trailers_checked(
+        GrpcStatus.new(.Internal, repeated_str("a", 100000)))) != "OK"
+}
+
+test "negative r8: decoder finish and web body require clean end" {
+    // A whole gRPC-Web body without its trailer is status-less,
+    // never a silent OK (README already promised exactly once).
+    assert err_text(decode_grpc_web_frames(bytes_of(""), 1024)) != "OK"
+    assert err_text(decode_grpc_web_frames(
+        bytes_of("0000000000"), 1024)) != "OK"
+    match encode_grpc_web_status_trailer_frame(GrpcStatus.ok(), 1024) {
+        .Ok(frame) => assert err_text(
+            decode_grpc_web_frames(frame, 1024)) == "OK",
+        .Err(_) => assert false,
+    }
+    // FrameDecoder.finish: drained and clean is Ok; truncated,
+    // undrained, or poisoned is an error, not a clean end.
+    let clean = FrameDecoder.new()
+    assert err_text(clean.push(bytes_of("0000000000"))) == "OK"
+    match clean.take_frame() { .Ok(.Some(_)) => {}, _ => assert false }
+    assert err_text(clean.finish()) == "OK"
+    let truncated = FrameDecoder.new()
+    assert err_text(truncated.push(bytes_of("0000000005aabb"))) == "OK"
+    assert err_text(truncated.finish()) != "OK"
+    let undrained = FrameDecoder.new()
+    assert err_text(undrained.push(bytes_of("0000000000"))) == "OK"
+    assert err_text(undrained.finish()) != "OK"
+    let poisoned = FrameDecoder.new()
+    assert err_text(poisoned.push(bytes_of("0200000000"))) == "OK"
+    match poisoned.take_frame() {
+        .Ok(_) => assert false,
+        .Err(_) => assert true,
+    }
+    assert err_text(poisoned.finish()) != "OK"
+    // GrpcWebFrameDecoder.finish additionally requires the trailer.
+    let web_clean = GrpcWebFrameDecoder.new()
+    match encode_grpc_web_status_trailer_frame(GrpcStatus.ok(), 1024) {
+        .Ok(frame) => assert err_text(web_clean.push(frame)) == "OK",
+        .Err(_) => assert false,
+    }
+    match web_clean.take_frame() {
+        .Ok(.Some(frame)) => assert frame.trailer,
+        _ => assert false,
+    }
+    assert err_text(web_clean.finish()) == "OK"
+    let web_data_only = GrpcWebFrameDecoder.new()
+    assert err_text(web_data_only.push(bytes_of("0000000000"))) == "OK"
+    match web_data_only.take_frame() {
+        .Ok(.Some(_)) => {},
+        _ => assert false,
+    }
+    assert err_text(web_data_only.finish()) != "OK"
+    let web_empty = GrpcWebFrameDecoder.new()
+    assert err_text(web_empty.finish()) != "OK"
+}
+
+test "negative r8: parse_status validates grpc-status-details-bin" {
+    // The details payload is part of the status: one canonical
+    // strict-base64 value is fine; garbage, duplicate, plain, or
+    // variant spellings are a second status payload, refused.
+    let good = Vec.new<(str, str)>()
+    good.push(("grpc-status", "5"))
+    good.push(("grpc-status-details-bin", "AA=="))
+    match parse_status(good) {
+        .Ok(status) => assert status_number(status.code) == 5,
+        .Err(_) => assert false,
+    }
+    for bad_value in ["!!!not-base64!!!", "AB==", "A"] {
+        let bad = Vec.new<(str, str)>()
+        bad.push(("grpc-status", "5"))
+        bad.push(("grpc-status-details-bin", bad_value.clone()))
+        assert err_text(parse_status(bad)) != "OK"
+    }
+    let dup = Vec.new<(str, str)>()
+    dup.push(("grpc-status", "5"))
+    dup.push(("grpc-status-details-bin", "AA=="))
+    dup.push(("grpc-status-details-bin", "AA=="))
+    assert err_text(parse_status(dup)) != "OK"
+    for variant_key in ["grpc-status-details",
+            "grpc_status_details_bin", "grpc-status-details-bin-bin"] {
+        let variant = Vec.new<(str, str)>()
+        variant.push(("grpc-status", "5"))
+        variant.push((variant_key.clone(), "AA=="))
+        assert err_text(parse_status(variant)) != "OK"
+    }
+}

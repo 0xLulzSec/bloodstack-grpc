@@ -5,8 +5,50 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-31
+
 ### Security
 
+- Differential review round 8 (residual transport / message),
+  reviewed against a defensive ethical-hacking checklist
+  methodology (API4 unrestricted resource consumption, parser
+  differentials, header/trailer smuggling); no external repository
+  code was installed or run. The transport-owned metadata family
+  now also covers the HTTP/2 pseudo-headers (`:method`, `:path`,
+  `:scheme`, `:authority`, `:status`), residual proxy-trust
+  spellings (bare `x-forwarded`, `cf-connecting-ip`,
+  `true-client-ip`, `x-client-ip`, `x-cluster-client-ip`,
+  `fastly-client-ip`, `x-original-host`, `x-host`, `referrer`,
+  `accept`, `via`), `x-envoy-*` mesh-internal keys, and
+  response/security headers (`access-control-*`, `cache-control`,
+  `location`, `content-security-policy`,
+  `strict-transport-security`, `x-frame-options`,
+  `x-content-type-options`, `referrer-policy`,
+  `permissions-policy`, `cross-origin-*-policy`): user metadata
+  and trailer frames may no longer carry them, inbound duplicates
+  are refused. Trace context (`traceparent`, `tracestate`,
+  `x-amzn-trace-id`, `x-b3-*`) stays legal once as user metadata
+  but duplicates/variant spellings are now refused. New
+  `check_content_type_from_metadata` / `check_te_from_metadata`
+  refuse missing/duplicate/variant content-type and any `te` that
+  is not exactly one `trailers`, instead of a first-wins lookup;
+  content-type and loopback checks no longer trim edge whitespace
+  into acceptance. `grpc_message_decode` caps its input at
+  `MAX_METADATA_VALUE_BYTES` standalone, and
+  `status_trailers_checked` refuses an over-cap message before
+  percent-encoding it. `parse_status` validates
+  `grpc-status-details-bin` (one canonical strict-base64 value).
+  `FrameDecoder.finish` / `GrpcWebFrameDecoder.finish` refuse a
+  truncated, undrained, poisoned, or (gRPC-Web) trailer-less
+  stream instead of letting `close()` read as a clean end, and
+  `decode_grpc_web_frames` now requires its trailer frame (empty
+  and data-only bodies are refused, as the README already
+  promised). Breaking: user metadata/trailer frames carrying the
+  newly transport-owned keys, duplicate trace context,
+  edge-whitespace content-type/loopback values, over-cap
+  standalone `grpc-message` decodes, garbage/duplicate
+  status-details, and trailer-less gRPC-Web bodies are now
+  refused. Test suite grows from 104 to 109 tests.
 - Audit fix: metadata-key lowercasing/family normalisation and
   proto `json_name_for` no longer panic on non-ASCII input;
   `.proto` nested-message parsing and validation are depth-capped
@@ -318,8 +360,6 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   moved the example program to the `examples/` workspace member, and pinned
   the toolchain in `workspace.blood`.
 
-## [0.1.0] - 2026-12-31
-
 ### Added
 
 - Protocol Buffers wire codec in pure Blood: varint, zigzag, fixed32/64,
@@ -333,8 +373,10 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   `grpc-message` percent-encoding, metadata key and binary value rules,
   `grpc-timeout` values, method paths, and Timestamp/Duration shapes.
 
-Transport scope: the package works at the message layer. HTTP/2 itself
-(header compression, stream multiplexing, flow control, TLS/ALPN) and
-payload compression belong to the transport it is paired with.
+### Known limitations
+
+- Message layer only: HTTP/2 itself (HPACK header compression, stream
+  multiplexing, flow control, TLS/ALPN), sockets, and payload
+  compression belong to the transport this package is paired with.
 
 Tested with Blood toolchain 0.0.28.
