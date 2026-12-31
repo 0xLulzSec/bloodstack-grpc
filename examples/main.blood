@@ -48,13 +48,15 @@ service Orders {
         .Ok(frames) => match decode_fields(frames[0].payload) {
             .Err(m) => std.sys.Stdio.write_out("message error: ${m}\n")?,
             .Ok(fields) => {
-                let id = match first_string(fields, 1) {
+                // Singular fields: last-wins, wrong wire type is an
+                // error (the last_*_checked helpers), never first-wins.
+                let id = match last_string_checked(fields, 1) {
                     .Ok(.Some(s)) => s.clone(),
                     _ => "?",
                 }
-                let total = match first_varint(fields, 2) {
-                    .Some(v) => as_int64(v),
-                    .None => 0,
+                let total = match last_varint_checked(fields, 2) {
+                    .Ok(.Some(v)) => as_int64(v),
+                    _ => 0,
                 }
                 std.sys.Stdio.write_out("decoded order ${id}, total_cents=${total}, ${fields.len()} fields on the wire\n")?
             },

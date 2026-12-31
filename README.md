@@ -14,7 +14,7 @@ finish every call.
 | `proto.blood` | `.proto` parser (messages, enums, services, maps, oneofs, reserved ranges, options, streaming rpc) plus schema validation and a dispatch table |
 | `grpc.blood` | Length-prefixed message frames, an incremental frame decoder, all 17 status codes, trailers, metadata rules, `grpc-timeout` values, method paths, and Timestamp/Duration shapes |
 | `main.blood` | Runnable example: parse a schema, encode a message, frame it, decode it back |
-| `tests.blood` | 109 tests built on published encoding vectors, including negative hardening tests |
+| `tests.blood` | 111 tests built on published encoding vectors, including negative hardening tests |
 
 ## Install
 
@@ -74,9 +74,9 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     match bloodstack_grpc.decode_frames(frame) {
         .Ok(frames) => match bloodstack_grpc.decode_fields(frames[0].payload) {
             .Ok(fields) => {
-                let total = match bloodstack_grpc.first_varint(fields, 2) {
-                    .Some(v) => bloodstack_grpc.as_int64(v),
-                    .None => 0,
+                let total = match bloodstack_grpc.last_varint_checked(fields, 2) {
+                    .Ok(.Some(v)) => bloodstack_grpc.as_int64(v),
+                    _ => 0,
                 }
                 std.sys.Stdio.write_out("total_cents=${total}\n")?
             },
@@ -139,9 +139,13 @@ at a depth of 100) turns a whole message into a generic `Vec<Field>` and
 `encode_fields` turns it back, so fields your schema does not know about
 survive a decode/encode round trip semantically and in order
 (byte for byte for canonical input; padded varints/tags/lengths are
-re-encoded canonically, group bodies verbatim). `first_varint`,
-`first_string`, `first_bytes`, `first_fixed32`, and `first_fixed64` pull
-individual fields out of that list.
+re-encoded canonically, group bodies verbatim). For singular fields
+use `last_varint_checked`, `last_string_checked`,
+`last_bytes_checked`, `last_fixed32_checked`, and
+`last_fixed64_checked`: protobuf singular semantics are last-wins,
+and the same field number arriving with another wire type is an
+error. The older `first_*` helpers remain as lookup conveniences
+only -- they are not singular-field semantics.
 
 Proto2 groups (wire types 3 and 4) are deprecated: the typed `Reader`
 rejects them, but `decode_fields` preserves an unknown group verbatim
@@ -187,8 +191,18 @@ field numbers and names; invalid map key types; `required` under proto3;
 proto3 enums whose first value is not zero; duplicate enum values
 without `allow_alias`; duplicate top-level and method names. Imports are
 recorded, never fetched, so resolving types across files is the caller's
-step. Proto2 `extend` blocks are skipped so the rest of a schema still
-parses; groups are an error.
+step. Proto2 `extend` blocks are skipped (the block alone, never the
+declaration after it) so the rest of a schema still parses; groups
+are an error. Untrusted schemas are bounded before allocation:
+`parse_proto` refuses sources over `MAX_PROTO_SOURCE_BYTES` (4 MiB)
+or `MAX_PROTO_TOKENS` (262,144) tokens, nested messages, skipped
+blocks, and aggregate option values share a nesting ceiling of 100,
+and `parse_proto_with_limits` raises the bounds explicitly.
+Integer literals follow protoc (`010` is octal 8, `08` and a bare
+`0x` are errors, `-9223372036854775808` is representable), field
+numbers 0 / 19000..19999 / above 536870911 are refused at parse
+time, and string escapes above one byte (`\400`) are errors rather
+than being masked or dropped.
 
 ## gRPC layer
 
@@ -219,11 +233,7 @@ parses; groups are an error.
   `GrpcWebTextDecoder` (text chunks may split a base64 quantum
   anywhere, including inside padding; at most 3 chars buffered,
   total decoded size capped, `finish()` flushes a final unpadded
-  partial quantum). `finish()` on both frame decoders refuses a truncated/undrained
-  stream (and, for gRPC-Web, one that ended without its trailer)
-  instead of letting `close()` read as a clean end; a whole
-  gRPC-Web body with no trailer frame is likewise refused. Every
-  incremental decoder also carries an
+  partial quantum). Every incremental decoder also carries an
   aggregate per-stream budget by default (16,384 messages / 64 MiB
   payload, the `StreamBudget` defaults): per-message caps alone let
   a peer send individually legal frames forever, so the bound is a
@@ -247,10 +257,6 @@ parses; groups are an error.
   responses that carry no trailers, and `grpc_status_to_http_status`
   is the google.rpc reverse table for serving a status over plain
   HTTP (deliberately not the inverse: several codes share a 400).
-  `parse_status` also validates `grpc-status-details-bin` (one
-  canonical strict-base64 value; garbage/duplicate/variant details
-  are a second status payload), and `grpc_message_decode` itself
-  caps its input at the metadata value limit.
   `status_trailers_checked` refuses a message its own parser would
   refuse (NUL, oversize once percent-encoded) instead of truncating
   it, and leading/trailing spaces in a message are percent-encoded
@@ -284,12 +290,7 @@ parses; groups are an error.
   (`content-type`, `host`, `te`, `cookie`, `set-cookie`,
   `proxy-authorization`, `connection`, `content-encoding`, the
   proxy-trust `forwarded` / `x-forwarded-*` / `x-real-ip` /
-  method-override / original-url family plus its residual spellings
-  (bare `x-forwarded`, CDN client-IP and original-host headers),
-  HTTP/2 pseudo-headers (`:method` / `:path` / `:scheme` /
-  `:authority` / `:status`), `x-envoy-*` mesh-internal keys,
-  response/security headers (`access-control-*`, `cache-control`,
-  `location`, CSP/HSTS and friends), browser-owned `origin` /
+  method-override / original-url family, browser-owned `origin` /
   `referer`, auth challenges, and the other
   `is_transport_metadata_key` headers -- user metadata carrying them
   is header smuggling, e.g. a spoofed client IP for a downstream
@@ -320,14 +321,7 @@ parses; groups are an error.
   every segment as a proto identifier, so spaces, `%2F`, `..`, and
   empty segments cannot reach a transport that normalises differently;
   `is_grpc_content_type` / `is_grpc_web_content_type` are exact
-  allowlists (`+proto`, `+json`, gRPC-Web text variants), not
-  prefixes, and never trim edge whitespace into acceptance;
-  `check_content_type_from_metadata` / `check_te_from_metadata`
-  read those two transport headers from a metadata block without
-  first-wins (missing/duplicate/variant content-type, or a `te`
-  that is not exactly one `trailers`, is UNIMPLEMENTED). Trace
-  context (`traceparent`, `x-b3-*`, ...) may propagate once as
-  user metadata, but duplicates are refused like credentials.
+  allowlists (`+proto`, `+json`, gRPC-Web text variants), not prefixes.
 - **Deadlines.** `grpc-timeout` encode/decode across all six units in
   strict canonical form, plus a `Deadline` type on the caller's
   monotonic microsecond clock: `Deadline.from_header` clamps a
@@ -454,7 +448,7 @@ require TLS for every non-loopback peer (`require_tls`).
 
 ```bash
 blood check
-blood test    # 109 tests, vectors from the protobuf encoding guide
+blood test    # 104 tests, vectors from the protobuf encoding guide
 cd examples && blood run     # example program
 ```
 

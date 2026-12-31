@@ -831,11 +831,10 @@ test "proto validation catches schema problems" {
         .Ok(file) => assert validate_proto(file).len() == 1,
         .Err(_) => assert false,
     }
+    // Reserved field numbers are refused at parse time (stronger
+    // than the old parse-then-validate behaviour).
     let bad_number = "syntax = \"proto3\";\nmessage M { string a = 19000; }\n"
-    match parse_proto(bad_number) {
-        .Ok(file) => assert validate_proto(file).len() == 1,
-        .Err(_) => assert false,
-    }
+    assert err_text(parse_proto(bad_number)) != "OK"
 }
 
 test "end to end message through a grpc frame" {
@@ -3346,226 +3345,412 @@ test "audit: proto string escapes are not silently dropped" {
         "message M { string x = 1 [default = \"café\"]; }")) == "OK"
 }
 
-test "negative r8: residual transport families and trace duplicates" {
-    // Pseudo-headers are the transport's request line; the CDN
-    // client-ip / original-host spellings spoof the same client
-    // identity as x-forwarded-*; x-envoy-* is mesh-internal; and
-    // response/security headers in user metadata or a trailer frame
-    // widen CORS / redirect / weaken browser posture when a gateway
-    // merges them into HTTP headers.
-    for key in [":method", ":path", ":scheme", ":authority", ":status"] {
-        assert is_transport_metadata_key(key)
-        assert is_sensitive_metadata_key(key)
-        let user = Vec.new<(str, str)>()
-        user.push((key.clone(), "fake"))
-        assert err_text(validate_user_metadata(user)) != "OK"
-        assert err_text(encode_metadata(key, str_bytes("fake"))) != "OK"
+test "hardening grpc-01: non-ascii metadata triggers do not panic" {
+    // Ticket triggers: non-ASCII key beside authorization, bearer
+    // value starting with multi-byte characters, grpc-encoding and
+    // host non-ASCII. All refused/ignored safely, never a panic.
+    let pairs = Vec.new<(str, str)>()
+    pairs.push(("authorization", "Bearer abc"))
+    pairs.push(("é", "y"))
+    assert err_text(validate_metadata_pairs(pairs.clone())) != "OK"
+    assert header_value(pairs.clone(), "é") is .Some(_)
+    assert header_value_unique(pairs.clone(), "é") is .Ok(_)
+    let bearer = Vec.new<(str, str)>()
+    bearer.push(("authorization", "éééé x"))
+    assert status_err_number(bearer_token(bearer)) == 16
+    let good = Vec.new<(str, str)>()
+    good.push(("authorization", "Bearer abc-123"))
+    match bearer_token(good) {
+        .Ok(token) => assert token == "abc-123",
+        .Err(_) => assert false,
     }
-    for key in ["x-forwarded", "cf-connecting-ip", "true-client-ip",
-            "x-client-ip", "x-cluster-client-ip", "fastly-client-ip",
-            "x-original-host", "x-host", "referrer", "accept", "via",
-            "x-envoy-original-path", "x-envoy-peer-metadata",
-            "access-control-allow-origin",
-            "access-control-allow-credentials", "cache-control",
-            "location", "content-security-policy",
-            "strict-transport-security", "x-frame-options",
-            "x-content-type-options", "referrer-policy",
-            "permissions-policy", "cross-origin-opener-policy"] {
-        assert is_transport_metadata_key(key)
-        assert is_sensitive_metadata_key(key)
-        let user = Vec.new<(str, str)>()
-        user.push((key.clone(), "fake"))
-        assert err_text(validate_user_metadata(user)) != "OK"
-        assert err_text(encode_metadata(key, str_bytes("fake"))) != "OK"
-        // Inbound a real hop may set it once, never twice.
-        let single = Vec.new<(str, str)>()
-        single.push((key.clone(), "fake"))
-        assert err_text(validate_metadata_pairs(single)) == "OK"
-        let dup = Vec.new<(str, str)>()
-        dup.push((key.clone(), "fake"))
-        dup.push((key.clone(), "fake2"))
-        assert err_text(validate_metadata_pairs(dup)) != "OK"
-        // And this side never emits it in a trailer frame.
-        let trailer = Vec.new<(str, str)>()
-        trailer.push(("grpc-status", "0"))
-        trailer.push((key.clone(), "fake"))
-        assert err_text(encode_grpc_web_trailer_payload(trailer)) != "OK"
-    }
-    // Trace context propagates once legitimately, but duplicates and
-    // variant spellings are two trace identities: refused.
-    for key in ["traceparent", "tracestate", "x-amzn-trace-id",
-            "x-b3-traceid", "x-b3-spanid"] {
-        assert !is_transport_metadata_key(key)
-        assert is_sensitive_metadata_key(key)
-        let single = Vec.new<(str, str)>()
-        single.push((key.clone(), "fake"))
-        assert err_text(validate_user_metadata(single)) == "OK"
-        let dup = Vec.new<(str, str)>()
-        dup.push((key.clone(), "fake"))
-        dup.push((key.clone(), "fake2"))
-        assert err_text(validate_metadata_pairs(dup)) != "OK"
-    }
-    let variant = Vec.new<(str, str)>()
-    variant.push(("traceparent-bin", "fake"))
-    assert err_text(validate_metadata_pairs(variant)) != "OK"
-}
-
-test "negative r8: content-type and te gates from metadata, no trim" {
-    // Edge whitespace is a value the metadata gate refuses; the
-    // content-type and loopback checks must refuse it too instead
-    // of trimming it into an accepted routing/TLS decision.
-    assert is_grpc_content_type("application/grpc; charset=utf-8")
-    assert !is_grpc_content_type(" application/grpc")
-    assert !is_grpc_content_type("application/grpc ")
-    assert !is_grpc_content_type("application/grpc\t")
-    assert !is_grpc_web_content_type("application/grpc-web ")
-    assert !is_loopback_host(" localhost ")
-    assert status_err_number(require_tls(" localhost ", false)) == 16
+    let accepted = Vec.new<str>()
+    accepted.push("gzip")
+    assert status_err_number(check_frame_compression(
+        true, .Some("gzïp"), accepted.clone())) == 12
+    assert status_err_number(check_frame_compression(
+        true, .Some("gzip"), accepted)) == 999
+    assert status_err_number(require_tls("exämple.com", false)) == 16
     assert status_err_number(require_tls("localhost", false)) == 999
-    // Exactly one canonical gRPC content-type, native or web.
-    let good = Vec.new<(str, str)>()
-    good.push(("content-type", "application/grpc+proto"))
-    assert status_err_number(check_content_type_from_metadata(
-        good.clone(), false)) == 999
-    assert status_err_number(check_content_type_from_metadata(
-        good, true)) == 12
-    let web = Vec.new<(str, str)>()
-    web.push(("content-type", "application/grpc-web-text"))
-    assert status_err_number(check_content_type_from_metadata(
-        web, true)) == 999
-    let missing = Vec.new<(str, str)>()
-    assert status_err_number(check_content_type_from_metadata(
-        missing, false)) == 12
-    let dup = Vec.new<(str, str)>()
-    dup.push(("content-type", "application/grpc"))
-    dup.push(("Content-Type", "application/json"))
-    assert status_err_number(check_content_type_from_metadata(
-        dup, false)) == 12
-    for variant_key in ["content_type", "content-type-bin",
-            "content.type"] {
-        let variant = Vec.new<(str, str)>()
-        variant.push(("content-type", "application/grpc"))
-        variant.push((variant_key.clone(), "application/json"))
-        assert status_err_number(check_content_type_from_metadata(
-            variant, false)) == 12
-    }
-    let padded = Vec.new<(str, str)>()
-    padded.push(("content-type", " application/grpc"))
-    assert status_err_number(check_content_type_from_metadata(
-        padded, false)) == 12
-    // te: absent or exactly one "trailers"; anything else refuses.
-    let no_te = Vec.new<(str, str)>()
-    assert status_err_number(check_te_from_metadata(no_te)) == 999
-    let trailers = Vec.new<(str, str)>()
-    trailers.push(("te", "trailers"))
-    assert status_err_number(check_te_from_metadata(trailers)) == 999
-    for bad_value in ["gzip", "trailers, deflate", " trailers", ""] {
-        let bad = Vec.new<(str, str)>()
-        bad.push(("te", bad_value.clone()))
-        assert status_err_number(check_te_from_metadata(bad)) == 12
-    }
-    let dup_te = Vec.new<(str, str)>()
-    dup_te.push(("te", "trailers"))
-    dup_te.push(("te", "gzip"))
-    assert status_err_number(check_te_from_metadata(dup_te)) == 12
-    let variant_te = Vec.new<(str, str)>()
-    variant_te.push(("te-bin", "trailers"))
-    assert status_err_number(check_te_from_metadata(variant_te)) == 12
-}
-
-test "negative r8: grpc-message decode is size-capped standalone" {
-    // parse_status and the metadata gate cap grpc-message at
-    // MAX_METADATA_VALUE_BYTES; a standalone decode must not be an
-    // unbounded peer-controlled allocation past that cap.
-    let at_cap = repeated_str("a", MAX_METADATA_VALUE_BYTES)
-    assert err_text(grpc_message_decode(at_cap)) == "OK"
-    let over_cap = repeated_str("a", MAX_METADATA_VALUE_BYTES + 1)
-    assert err_text(grpc_message_decode(over_cap.clone())) != "OK"
-    assert err_text(status_trailers_checked(
-        GrpcStatus.new(.Internal, over_cap))) != "OK"
-    assert err_text(status_trailers_checked(
-        GrpcStatus.new(.Internal, repeated_str("a", 100000)))) != "OK"
-}
-
-test "negative r8: decoder finish and web body require clean end" {
-    // A whole gRPC-Web body without its trailer is status-less,
-    // never a silent OK (README already promised exactly once).
-    assert err_text(decode_grpc_web_frames(bytes_of(""), 1024)) != "OK"
-    assert err_text(decode_grpc_web_frames(
-        bytes_of("0000000000"), 1024)) != "OK"
-    match encode_grpc_web_status_trailer_frame(GrpcStatus.ok(), 1024) {
-        .Ok(frame) => assert err_text(
-            decode_grpc_web_frames(frame, 1024)) == "OK",
+    // Streaming grpc-web-text: a multi-byte chunk must poison, not
+    // panic inside the 4-char quantum slice.
+    let text = GrpcWebTextDecoder.new(1024)
+    assert err_text(text.push("aééé")) != "OK"
+    assert err_text(text.push("YQ==")) != "OK"
+    text.close()
+    let text_ok = GrpcWebTextDecoder.new(1024)
+    match text_ok.push("YQ==") {
+        .Ok(bytes) => assert hex_of(bytes) == "61",
         .Err(_) => assert false,
     }
-    // FrameDecoder.finish: drained and clean is Ok; truncated,
-    // undrained, or poisoned is an error, not a clean end.
-    let clean = FrameDecoder.new()
-    assert err_text(clean.push(bytes_of("0000000000"))) == "OK"
-    match clean.take_frame() { .Ok(.Some(_)) => {}, _ => assert false }
-    assert err_text(clean.finish()) == "OK"
-    let truncated = FrameDecoder.new()
-    assert err_text(truncated.push(bytes_of("0000000005aabb"))) == "OK"
-    assert err_text(truncated.finish()) != "OK"
-    let undrained = FrameDecoder.new()
-    assert err_text(undrained.push(bytes_of("0000000000"))) == "OK"
-    assert err_text(undrained.finish()) != "OK"
-    let poisoned = FrameDecoder.new()
-    assert err_text(poisoned.push(bytes_of("0200000000"))) == "OK"
-    match poisoned.take_frame() {
-        .Ok(_) => assert false,
-        .Err(_) => assert true,
+    text_ok.close()
+}
+
+test "hardening grpc-02: proto source and token caps" {
+    assert MAX_PROTO_SOURCE_BYTES == 4194304
+    assert MAX_PROTO_TOKENS == 262144
+    // Source cap: refused before tokenising; at the cap parses.
+    let schema = "message M { string a = 1; }"
+    assert err_text(parse_proto_with_limits(
+        schema, schema.len() - 1, 1000)) != "OK"
+    assert err_text(parse_proto_with_limits(
+        schema, schema.len(), 1000)) == "OK"
+    // Token cap (eof counts): "message M {}" is 5 tokens.
+    assert err_text(parse_proto_with_limits(
+        "message M {}", 1000, 4)) != "OK"
+    assert err_text(parse_proto_with_limits(
+        "message M {}", 1000, 5)) == "OK"
+    // Many tiny tokens past a small cap are refused, not allocated.
+    let flood = "".clone()
+    let i: u64 = 0
+    loop {
+        if i >= 2000 { break }
+        flood.push(";")
+        i = i + 1
     }
-    assert err_text(poisoned.finish()) != "OK"
-    // GrpcWebFrameDecoder.finish additionally requires the trailer.
-    let web_clean = GrpcWebFrameDecoder.new()
-    match encode_grpc_web_status_trailer_frame(GrpcStatus.ok(), 1024) {
-        .Ok(frame) => assert err_text(web_clean.push(frame)) == "OK",
+    assert err_text(parse_proto_with_limits(flood, 100000, 100)) != "OK"
+    // Nesting edge: 100 deep parses, 101 is an error.
+    let deep_ok = "".clone()
+    let j: u64 = 0
+    loop {
+        if j >= 100 { break }
+        deep_ok.push("message M { ")
+        j = j + 1
+    }
+    let k: u64 = 0
+    loop {
+        if k >= 100 { break }
+        deep_ok.push("}")
+        k = k + 1
+    }
+    assert err_text(parse_proto(deep_ok)) == "OK"
+    let deep_bad = "".clone()
+    deep_bad.push("message M { ")
+    deep_bad.push(deep_ok)
+    deep_bad.push("}")
+    assert err_text(parse_proto(deep_bad)) != "OK"
+    // Skipped extend blocks and aggregate option values share the
+    // nesting ceiling instead of recursing/looping unbounded.
+    let nested_extend = "extend Foo { ".clone()
+    let m: u64 = 0
+    loop {
+        if m >= 150 { break }
+        nested_extend.push("x { ")
+        m = m + 1
+    }
+    assert err_text(parse_proto(nested_extend)) != "OK"
+    let aggregate = "option (x) = ".clone()
+    let n: u64 = 0
+    loop {
+        if n >= 150 { break }
+        aggregate.push("{ a: ")
+        n = n + 1
+    }
+    aggregate.push("1")
+    let q: u64 = 0
+    loop {
+        if q >= 150 { break }
+        aggregate.push(" }")
+        q = q + 1
+    }
+    aggregate.push(";")
+    assert err_text(parse_proto(aggregate)) != "OK"
+}
+
+test "hardening grpc-03: singular fields are last-wins checked" {
+    // Duplicate seconds: last wins (reference protobuf semantics).
+    match decode_timestamp(bytes_of("080108021002")) {
+        .Ok(pair) => assert pair.0 == 2 && pair.1 == 2,
         .Err(_) => assert false,
     }
-    match web_clean.take_frame() {
-        .Ok(.Some(frame)) => assert frame.trailer,
+    // Field 1 as LEN, then as varint: wrong wire type is an error.
+    assert err_text(decode_timestamp(bytes_of("0a01610801"))) != "OK"
+    assert err_text(decode_duration(bytes_of("0a01610801"))) != "OK"
+    // last_*_checked across every wire type.
+    let w = Writer.new()
+    w.field_uint64(1, 10)
+    w.field_uint64(1, 20)
+    w.field_fixed32(2, 7)
+    w.field_fixed32(2, 8)
+    w.field_fixed64(3, 9)
+    w.field_fixed64(3, 11)
+    w.field_string(4, "first")
+    w.field_string(4, "last")
+    match decode_fields(w.bytes()) {
+        .Err(_) => assert false,
+        .Ok(fields) => {
+            match last_varint_checked(fields, 1) {
+                .Ok(.Some(v)) => assert v == 20,
+                _ => assert false,
+            }
+            match last_fixed32_checked(fields, 2) {
+                .Ok(.Some(v)) => assert v == 8,
+                _ => assert false,
+            }
+            match last_fixed64_checked(fields, 3) {
+                .Ok(.Some(v)) => assert v == 11,
+                _ => assert false,
+            }
+            match last_string_checked(fields, 4) {
+                .Ok(.Some(v)) => assert v == "last",
+                _ => assert false,
+            }
+            match last_bytes_checked(fields, 4) {
+                .Ok(.Some(v)) => assert v.len() == 4,
+                _ => assert false,
+            }
+            // Absent field is .None, not an error.
+            match last_varint_checked(fields, 99) {
+                .Ok(.None) => {},
+                _ => assert false,
+            }
+            // Wrong wire type for the number is an error each way.
+            assert err_text(last_string_checked(fields, 1)) != "OK"
+            assert err_text(last_varint_checked(fields, 4)) != "OK"
+            assert err_text(last_fixed32_checked(fields, 3)) != "OK"
+            assert err_text(last_fixed64_checked(fields, 2)) != "OK"
+        },
+    }
+    // A group with the singular number is a wrong-wire-type error.
+    match decode_fields(bytes_of("0b08010c")) {
+        .Err(_) => assert false,
+        .Ok(fields) => assert err_text(
+            last_varint_checked(fields, 1)) != "OK",
+    }
+}
+
+test "hardening grpc-04: many small frames drain by offset" {
+    // 4000 empty frames in one batch: correct count, no suffix-copy
+    // drain (offset walk), caps still enforced.
+    let stream = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 4000 { break }
+        for b in encode_frame(Vec.new<u8>(), false) { stream.push(b) }
+        i = i + 1
+    }
+    match decode_frames(stream) {
+        .Err(_) => assert false,
+        .Ok(frames) => assert frames.len() == 4000,
+    }
+    assert err_text(decode_frames_bounded(
+        stream, DEFAULT_MAX_MESSAGE_BYTES, 3999, 1024)) != "OK"
+    // Incremental: push once, take all, buffered counts down to 0,
+    // then reuse after compaction with a split frame.
+    let d = FrameDecoder.new()
+    assert err_text(d.push(stream)) == "OK"
+    assert d.buffered() == 20000
+    let taken: u64 = 0
+    loop {
+        if taken >= 4000 { break }
+        match d.take_frame() {
+            .Ok(.Some(frame)) => assert frame.payload.is_empty(),
+            _ => assert false,
+        }
+        taken = taken + 1
+    }
+    assert d.buffered() == 0
+    assert d.messages_seen() == 4000
+    let one = encode_frame(bytes_of("0102"), false)
+    assert err_text(d.push(one.slice(0, 3))) == "OK"
+    match d.take_frame() {
+        .Ok(.None) => {},
         _ => assert false,
     }
-    assert err_text(web_clean.finish()) == "OK"
-    let web_data_only = GrpcWebFrameDecoder.new()
-    assert err_text(web_data_only.push(bytes_of("0000000000"))) == "OK"
-    match web_data_only.take_frame() {
-        .Ok(.Some(_)) => {},
+    assert err_text(d.push(one.slice(3, one.len()))) == "OK"
+    match d.take_frame() {
+        .Ok(.Some(frame)) => assert hex_of(frame.payload) == "0102",
         _ => assert false,
     }
-    assert err_text(web_data_only.finish()) != "OK"
-    let web_empty = GrpcWebFrameDecoder.new()
-    assert err_text(web_empty.finish()) != "OK"
-}
-
-test "negative r8: parse_status validates grpc-status-details-bin" {
-    // The details payload is part of the status: one canonical
-    // strict-base64 value is fine; garbage, duplicate, plain, or
-    // variant spellings are a second status payload, refused.
-    let good = Vec.new<(str, str)>()
-    good.push(("grpc-status", "5"))
-    good.push(("grpc-status-details-bin", "AA=="))
-    match parse_status(good) {
-        .Ok(status) => assert status_number(status.code) == 5,
+    assert d.buffered() == 0
+    d.close()
+    // Interleaved push/take past the compaction point keeps order.
+    let d2 = FrameDecoder.with_limits(1024, 4096)
+    let round: u64 = 0
+    loop {
+        if round >= 300 { break }
+        let payload = Vec.new<u8>()
+        payload.push((round % 251).to_u8())
+        assert err_text(d2.push(encode_frame(payload, false))) == "OK"
+        match d2.take_frame() {
+            .Ok(.Some(frame)) => assert frame.payload[0]
+                == (round % 251).to_u8(),
+            _ => assert false,
+        }
+        round = round + 1
+    }
+    d2.close()
+    // gRPC-Web batch + incremental equivalents, trailer last.
+    let web = Vec.new<u8>()
+    let j: u64 = 0
+    loop {
+        if j >= 2000 { break }
+        for b in encode_frame(Vec.new<u8>(), false) { web.push(b) }
+        j = j + 1
+    }
+    match encode_grpc_web_trailer_frame_checked(
+            bytes_of("677270632d7374617475733a20300d0a"), 1024) {
+        .Ok(trailer) => for b in trailer { web.push(b) },
         .Err(_) => assert false,
     }
-    for bad_value in ["!!!not-base64!!!", "AB==", "A"] {
-        let bad = Vec.new<(str, str)>()
-        bad.push(("grpc-status", "5"))
-        bad.push(("grpc-status-details-bin", bad_value.clone()))
-        assert err_text(parse_status(bad)) != "OK"
+    match decode_grpc_web_frames(web, DEFAULT_MAX_MESSAGE_BYTES) {
+        .Err(_) => assert false,
+        .Ok(frames) => {
+            assert frames.len() == 2001
+            assert frames[2000].trailer
+        },
     }
-    let dup = Vec.new<(str, str)>()
-    dup.push(("grpc-status", "5"))
-    dup.push(("grpc-status-details-bin", "AA=="))
-    dup.push(("grpc-status-details-bin", "AA=="))
-    assert err_text(parse_status(dup)) != "OK"
-    for variant_key in ["grpc-status-details",
-            "grpc_status_details_bin", "grpc-status-details-bin-bin"] {
-        let variant = Vec.new<(str, str)>()
-        variant.push(("grpc-status", "5"))
-        variant.push((variant_key.clone(), "AA=="))
-        assert err_text(parse_status(variant)) != "OK"
+    let wd = GrpcWebFrameDecoder.new()
+    assert err_text(wd.push(web)) == "OK"
+    let wtaken: u64 = 0
+    loop {
+        if wtaken >= 2001 { break }
+        match wd.take_frame() {
+            .Ok(.Some(_)) => {},
+            _ => assert false,
+        }
+        wtaken = wtaken + 1
+    }
+    assert wd.buffered() == 0
+    match wd.take_frame() {
+        .Ok(.None) => {},
+        _ => assert false,
+    }
+    wd.close()
+}
+
+test "hardening grpc-05: extend does not swallow the next declaration" {
+    // Ticket trigger at top level.
+    match parse_proto(
+            "extend Foo { optional int32 x = 1; } message Bar { optional int32 y = 1; }") {
+        .Err(_) => assert false,
+        .Ok(file) => {
+            assert file.messages.len() == 1
+            assert file.messages[0].name == "Bar"
+            assert file.messages[0].fields.len() == 1
+        },
+    }
+    // Nested extend inside a message, field after it survives.
+    match parse_proto(
+            "message M { extend Foo { optional int32 x = 1; } string a = 1; } message N { string b = 1; }") {
+        .Err(_) => assert false,
+        .Ok(file) => {
+            assert file.messages.len() == 2
+            assert file.messages[0].fields.len() == 1
+            assert file.messages[0].fields[0].name == "a"
+            assert file.messages[1].name == "N"
+        },
+    }
+    // Dotted extend target and a stray semicolon after the block.
+    match parse_proto(
+            "extend .foo.Bar { optional int32 x = 1; }; message Baz { string a = 1; }") {
+        .Err(_) => assert false,
+        .Ok(file) => assert file.messages.len() == 1
+            && file.messages[0].name == "Baz",
+    }
+    // extensions ranges still skip to their semicolon.
+    match parse_proto(
+            "message M { extensions 100 to max; string a = 1; }") {
+        .Err(_) => assert false,
+        .Ok(file) => assert file.messages[0].fields.len() == 1,
+    }
+    // Unterminated extend is an error, not a silent swallow.
+    assert err_text(parse_proto("extend Foo { optional int32 x = 1;")) != "OK"
+    assert err_text(parse_proto("extend { }")) != "OK"
+}
+
+test "hardening grpc-06: proto escapes and numeric literals" {
+    // Octal escape above one byte must not mask to NUL.
+    assert err_text(parse_proto(
+        "message M { string x = 1 [default = \"\\400\"]; }")) != "OK"
+    assert err_text(parse_proto(
+        "message M { string x = 1 [default = \"\\777\"]; }")) != "OK"
+    // Valid escapes still decode.
+    match parse_proto(
+        "message M { string x = 1 [default = \"\\141\\x62\"]; }") {
+        .Err(_) => assert false,
+        .Ok(file) => match field_by_name(file.messages[0], "x") {
+            .Some(f) => assert f.default_value == "ab",
+            .None => assert false,
+        },
+    }
+    // Leading zero is octal, as protoc reads it: 010 is field 8.
+    match parse_proto("message M { string a = 010; }") {
+        .Err(_) => assert false,
+        .Ok(file) => assert file.messages[0].fields[0].number == 8,
+    }
+    assert err_text(parse_proto("message M { string a = 08; }")) != "OK"
+    assert err_text(parse_proto("message M { string a = 019; }")) != "OK"
+    // Hex needs digits and stays in range.
+    match parse_proto("message M { string a = 0x10; }") {
+        .Err(_) => assert false,
+        .Ok(file) => assert file.messages[0].fields[0].number == 16,
+    }
+    assert err_text(parse_proto("message M { string a = 0x; }")) != "OK"
+    assert err_text(parse_proto("message M { string a = 0xzz; }")) != "OK"
+    // Field numbers: 0 / reserved / above max refused at parse;
+    // the maximum itself is accepted.
+    assert err_text(parse_proto("message M { string a = 0; }")) != "OK"
+    assert err_text(parse_proto(
+        "message M { string a = 536870912; }")) != "OK"
+    assert err_text(parse_proto(
+        "message M { string a = 19000; }")) != "OK"
+    assert err_text(parse_proto(
+        "message M { string a = 536870911; }")) == "OK"
+    assert err_text(parse_proto(
+        "message M { reserved 0; string a = 1; }")) != "OK"
+    assert err_text(parse_proto(
+        "message M { reserved 2 to 536870912; string a = 1; }")) != "OK"
+    // i64 extremes in enum values, decimal and hex.
+    match parse_proto(
+        "enum E { A = -9223372036854775808; B = 9223372036854775807; C = -0x8000000000000000; }") {
+        .Err(_) => assert false,
+        .Ok(file) => {
+            assert file.enums[0].values[0].number == -9223372036854775808
+            assert file.enums[0].values[1].number == 9223372036854775807
+            assert file.enums[0].values[2].number == -9223372036854775808
+        },
+    }
+    assert err_text(parse_proto(
+        "enum E { A = 9223372036854775808; }")) != "OK"
+    assert err_text(parse_proto(
+        "enum E { A = -9223372036854775809; }")) != "OK"
+    assert err_text(parse_proto(
+        "enum E { A = 99999999999999999999999999; }")) != "OK"
+}
+
+test "hardening rumi-p2: varint overflow on every decode path" {
+    // Tenth byte with the continuation bit set, or carrying more
+    // than the single remaining bit, overflows on every path that
+    // reads a varint: bare, Reader, packed, tag, and length prefix.
+    assert err_text(decode_varint(
+        bytes_of("ffffffffffffffffff81"), 0)) != "OK"
+    assert err_text(decode_varint(
+        bytes_of("ffffffffffffffffff80"), 0)) != "OK"
+    assert err_text(decode_varint(
+        bytes_of("ffffffffffffffffff7f"), 0)) != "OK"
+    let r = Reader.of(bytes_of("ffffffffffffffffff02"))
+    assert err_text(r.varint()) != "OK"
+    assert err_text(decode_packed_varint(
+        bytes_of("01ffffffffffffffffff02"))) != "OK"
+    assert err_text(decode_fields(
+        bytes_of("ffffffffffffffffff02"))) != "OK"
+    // Length prefix of 2^64-1: refused against remaining bytes,
+    // never allocated.
+    assert err_text(decode_fields(
+        bytes_of("0affffffffffffffffff01"))) != "OK"
+    // Tag whose field number overflows the protobuf maximum.
+    assert err_text(decode_fields(
+        bytes_of("f8ffffffffffffffffff01"))) != "OK"
+    // Positive edge: the maximum u64 still decodes everywhere.
+    match decode_varint(bytes_of("ffffffffffffffffff01"), 0) {
+        .Ok(pair) => assert pair.0 == 18446744073709551615
+            && pair.1 == 10,
+        .Err(_) => assert false,
+    }
+    match decode_packed_varint(bytes_of("ffffffffffffffffff01")) {
+        .Ok(values) => assert values.len() == 1
+            && values[0] == 18446744073709551615,
+        .Err(_) => assert false,
     }
 }

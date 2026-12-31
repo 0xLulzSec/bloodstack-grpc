@@ -882,6 +882,13 @@ pub fn fields_for(fields: Vec<Field>, number: u64) -> Vec<Field> {
     out
 }
 
+// The first_* helpers below are lookup conveniences, NOT protobuf
+// singular-field semantics: they return the first occurrence and
+// ignore the same field number arriving with another wire type.
+// Singular fields are last-wins in every reference implementation
+// and a wrong wire type is an error; use the last_*_checked helpers
+// for anything read as a singular field, or two parsers will read
+// different values from the same bytes.
 pub fn first_varint(fields: Vec<Field>, number: u64) -> Option<u64> {
     loop (i: u64 = 0) {
         if i >= fields.len() {
@@ -938,6 +945,110 @@ pub fn first_string(fields: Vec<Field>, number: u64) -> Result<Option<str>, str>
     match first_bytes(fields, number) {
         .None => .Ok(.None),
         .Some(raw) => try { .Ok(.Some(std.text.from_utf8(raw)?)) } catch { std.Malformed { .. } => .Err("string field ${number} is not valid UTF-8") },
+    }
+}
+
+/// Singular varint field with protobuf semantics: the LAST
+/// occurrence wins, and the same field number arriving with any
+/// other wire type (including a proto2 group) is an error, never
+/// silently skipped in favour of a varint occurrence.
+pub fn last_varint_checked(fields: Vec<Field>, number: u64) -> Result<Option<u64>, str> {
+    loop (i: u64 = 0, found: Option<u64> = .None) {
+        if i >= fields.len() {
+            break .Ok(found)
+        } else {
+            match fields[i] {
+                .Varint(n, v) => if n == number {
+                    continue(i + 1, .Some(v))
+                } else {
+                    continue(i + 1, found)
+                },
+                _ => if field_number(fields[i]) == number {
+                    break .Err("field ${number} has the wrong wire type (expected varint)")
+                } else {
+                    continue(i + 1, found)
+                },
+            }
+        }
+    }
+}
+
+/// Singular fixed32 field, last-wins with wrong-wire-type error;
+/// see last_varint_checked.
+pub fn last_fixed32_checked(fields: Vec<Field>, number: u64) -> Result<Option<u64>, str> {
+    loop (i: u64 = 0, found: Option<u64> = .None) {
+        if i >= fields.len() {
+            break .Ok(found)
+        } else {
+            match fields[i] {
+                .Fixed32(n, v) => if n == number {
+                    continue(i + 1, .Some(v))
+                } else {
+                    continue(i + 1, found)
+                },
+                _ => if field_number(fields[i]) == number {
+                    break .Err("field ${number} has the wrong wire type (expected fixed32)")
+                } else {
+                    continue(i + 1, found)
+                },
+            }
+        }
+    }
+}
+
+/// Singular fixed64 field, last-wins with wrong-wire-type error;
+/// see last_varint_checked.
+pub fn last_fixed64_checked(fields: Vec<Field>, number: u64) -> Result<Option<u64>, str> {
+    loop (i: u64 = 0, found: Option<u64> = .None) {
+        if i >= fields.len() {
+            break .Ok(found)
+        } else {
+            match fields[i] {
+                .Fixed64(n, v) => if n == number {
+                    continue(i + 1, .Some(v))
+                } else {
+                    continue(i + 1, found)
+                },
+                _ => if field_number(fields[i]) == number {
+                    break .Err("field ${number} has the wrong wire type (expected fixed64)")
+                } else {
+                    continue(i + 1, found)
+                },
+            }
+        }
+    }
+}
+
+/// Singular length-delimited field, last-wins with
+/// wrong-wire-type error; see last_varint_checked.
+pub fn last_bytes_checked(fields: Vec<Field>, number: u64) -> Result<Option<Vec<u8>>, str> {
+    loop (i: u64 = 0, found: Option<Vec<u8>> = .None) {
+        if i >= fields.len() {
+            break .Ok(found)
+        } else {
+            match fields[i] {
+                .Len(n, v) => if n == number {
+                    continue(i + 1, .Some(v.clone()))
+                } else {
+                    continue(i + 1, found)
+                },
+                _ => if field_number(fields[i]) == number {
+                    break .Err("field ${number} has the wrong wire type (expected length-delimited)")
+                } else {
+                    continue(i + 1, found)
+                },
+            }
+        }
+    }
+}
+
+/// Singular string field, last-wins with wrong-wire-type error and
+/// strict UTF-8 on the winning value; see last_varint_checked.
+pub fn last_string_checked(fields: Vec<Field>, number: u64) -> Result<Option<str>, str> {
+    match last_bytes_checked(fields, number) {
+        .Err(m) => .Err(m.clone()),
+        .Ok(.None) => .Ok(.None),
+        .Ok(.Some(raw)) => try { .Ok(.Some(std.text.from_utf8(raw)?)) } catch { std.Malformed { .. } => .Err("string field ${number} is not valid UTF-8") },
     }
 }
 

@@ -100,11 +100,22 @@ fn push_byte_str(mut out: str, b: u8) {
     out.push(try { std.text.from_utf8(one)? } catch { std.Malformed { .. } => "" })
 }
 
-fn tokenize(source: str) -> Result<Vec<Token>, str> {
+// Amplification bounds for untrusted schemas (reflection/upload):
+// a hostile .proto must be refused by size/token count before the
+// parser allocates a token vector proportional to the input, and
+// skipped/aggregate blocks get the same nesting ceiling as nested
+// messages. parse_proto_with_limits lets a caller with a legitimately
+// larger schema raise them explicitly.
+pub const MAX_PROTO_SOURCE_BYTES: u64 = 4194304
+pub const MAX_PROTO_TOKENS: u64 = 262144
+
+fn tokenize(source: str, max_tokens: u64) -> Result<Vec<Token>, str> {
     let toks = Vec.new<Token>()
     let n = source.len()
     loop (i: u64 = 0, line: u64 = 1, col: u64 = 1) {
-        if i >= n {
+        if toks.len() >= max_tokens {
+            break .Err("proto source exceeds the limit of ${max_tokens} tokens")
+        } else if i >= n {
             toks.push(Token { kind: "eof", text: "", line: line, col: col })
             break .Ok(toks.clone())
         } else {
@@ -187,9 +198,11 @@ fn tokenize(source: str) -> Result<Vec<Token>, str> {
             } else if b == 123 || b == 125 || b == 40 || b == 41 || b == 61
                 || b == 59 || b == 60 || b == 62 || b == 91 || b == 93
                 || b == 44 || b == 46 || b == 45 || b == 58 {
+                let symbol = "".clone()
+                push_byte_str(mut symbol, b)
                 toks.push(Token {
                     kind: "symbol",
-                    text: source[i..i + 1].clone(),
+                    text: symbol,
                     line: line,
                     col: col,
                 })
@@ -281,10 +294,14 @@ fn scan_string(source: str, start: u64) -> Result<(str, u64), str> {
                                 break (j, val)
                             }
                         }
-                        if (scanned.1 & 255) >= 128 {
+                        if scanned.1 > 255 {
+                            // \400 and friends: masking to a byte
+                            // would silently rewrite the literal.
+                            break .Err("octal escape exceeds one byte in string literal")
+                        } else if scanned.1 >= 128 {
                             break .Err("octal escape is not valid UTF-8 in string literal")
                         }
-                        push_byte_str(mut out, (scanned.1 & 255).to_u8())
+                        push_byte_str(mut out, scanned.1.to_u8())
                         continue(scanned.0)
                     } else {
                         break .Err("unknown escape in string literal")
@@ -428,27 +445,52 @@ fn parse_dotted_name(mut p: Parser) -> Result<str, str> {
     }
 }
 
-fn parse_int_literal(text: str) -> Result<i64, str> {
-    if text.starts_with("0x") || text.starts_with("0X") {
-        let rest = text[2..text.len()].clone()
-        loop (i: u64 = 0, acc: i64 = 0) {
-            if i >= rest.len() {
+// Magnitude of an integer literal in protoc syntax: 0x/0X hex,
+// a leading 0 means octal (010 is 8, and 08/09 are errors, exactly
+// as protoc reads them -- reading 010 as decimal 10 silently
+// renumbered the field), otherwise decimal. The magnitude may reach
+// 9223372036854775808 so parse_signed_int can form i64::MIN;
+// parse_int_literal itself refuses anything above i64::MAX.
+fn parse_int_magnitude(text: str) -> Result<u64, str> {
+    let is_hex = text.starts_with("0x") || text.starts_with("0X")
+    let is_octal = !is_hex && text.len() > 1 && text.byte(0) == 48
+    let base: u64 = if is_hex { 16 } else if is_octal { 8 } else { 10 }
+    let start: u64 = if is_hex { 2 } else { 0 }
+    if text.len() <= start {
+        .Err("invalid integer literal \"${error_echo(text)}\"")
+    } else {
+        loop (i: u64 = start, acc: u64 = 0) {
+            if i >= text.len() {
                 break .Ok(acc)
             } else {
-                let v = hex_value(rest.byte(i))
-                if v < 0 {
+                let b = text.byte(i)
+                let digit = if is_hex {
+                    hex_value(b)
+                } else if b >= 48 && b <= 57 {
+                    (b - 48).to_i64()
+                } else {
+                    -1
+                }
+                if digit < 0 || digit.to_u64() >= base {
                     break .Err("invalid integer literal \"${error_echo(text)}\"")
-                } else if acc > 576460752303423487 {
+                } else if acc > (9223372036854775808 - digit.to_u64()) / base {
                     break .Err("integer literal \"${error_echo(text)}\" is too large")
                 } else {
-                    continue(i + 1, acc * 16 + v)
+                    continue(i + 1, acc * base + digit.to_u64())
                 }
             }
         }
-    } else {
-        try { .Ok(std.num.parse_i64(text)?) }
-            catch { std.Malformed { .. } => .Err("invalid integer literal \"${error_echo(text)}\""),
-                    std.Overflow {} => .Err("integer literal \"${error_echo(text)}\" is too large") }
+    }
+}
+
+fn parse_int_literal(text: str) -> Result<i64, str> {
+    match parse_int_magnitude(text) {
+        .Err(m) => .Err(m.clone()),
+        .Ok(magnitude) => if magnitude > 9223372036854775807 {
+            .Err("integer literal \"${error_echo(text)}\" is too large")
+        } else {
+            .Ok(magnitude.to_i64())
+        },
     }
 }
 
@@ -465,8 +507,17 @@ fn parse_signed_int(mut p: Parser) -> Result<i64, str> {
         .Err(p.error("expected an integer"))
     } else {
         p.advance()
-        match parse_int_literal(t.text) {
-            .Ok(v) => .Ok(if negative { -v } else { v }),
+        match parse_int_magnitude(t.text) {
+            .Ok(magnitude) => if negative
+                    && magnitude == 9223372036854775808 {
+                .Ok(-9223372036854775808)
+            } else if magnitude > 9223372036854775807 {
+                .Err("integer literal \"${error_echo(t.text)}\" is too large")
+            } else if negative {
+                .Ok(-magnitude.to_i64())
+            } else {
+                .Ok(magnitude.to_i64())
+            },
             .Err(m) => .Err(m.clone()),
         }
     }
@@ -499,6 +550,9 @@ fn parse_value_text(mut p: Parser) -> Result<str, str> {
             } else {
                 let tok = p.advance()
                 if tok.kind == "symbol" && tok.text == "{" {
+                    if depth >= MAX_PROTO_NESTING {
+                        break .Err(p.error("aggregate option value nesting exceeds the limit of ${MAX_PROTO_NESTING}"))
+                    }
                     out.push("{ ")
                     continue(depth + 1)
                 } else if tok.kind == "symbol" && tok.text == "}" {
@@ -716,8 +770,11 @@ fn parse_field(mut p: Parser, oneof_name: str) -> Result<ProtoField, str> {
         .Ok(v) => v,
         .Err(m) => return .Err(m.clone()),
     }
-    if number < 0 {
-        return .Err(p.error("field number must be positive"))
+    if number < 0 || !valid_field_number(number.to_u64()) {
+        // 0, the protobuf-reserved 19000..19999, and anything above
+        // MAX_FIELD_NUMBER are refused at parse time, not left for a
+        // later validate_proto the caller may never run.
+        return .Err(p.error("invalid field number ${number}"))
     }
     field.number = number.to_u64()
     let options = match parse_bracket_options(mut p) {
@@ -787,6 +844,9 @@ fn skip_balanced_block(mut p: Parser) -> Result<(), str> {
             } else {
                 let tok = p.advance()
                 if tok.kind == "symbol" && tok.text == "{" {
+                    if depth >= MAX_PROTO_NESTING {
+                        break .Err(p.error("block nesting exceeds the limit of ${MAX_PROTO_NESTING}"))
+                    }
                     continue(depth + 1)
                 } else if tok.kind == "symbol" && tok.text == "}" {
                     if depth <= 1 {
@@ -818,6 +878,19 @@ fn skip_to_semicolon(mut p: Parser) -> Result<(), str> {
             p.advance()
             continue
         }
+    }
+}
+
+// `extend Foo { ... }` (the leading `extend` is already consumed):
+// a dotted type name and one balanced block, and that is the whole
+// statement -- there is no terminating ';'. Routing it through
+// skip_to_semicolon kept consuming after the block and silently
+// swallowed the next declaration up to its first ';'. A stray ';'
+// after the block is an empty statement the caller's loop skips.
+fn skip_extend_block(mut p: Parser) -> Result<(), str> {
+    match parse_dotted_name(mut p) {
+        .Err(m) => .Err(m.clone()),
+        .Ok(_) => skip_balanced_block(mut p),
     }
 }
 
@@ -960,7 +1033,8 @@ fn parse_message_depth(mut p: Parser, depth: u64) -> Result<ProtoMessage, str> {
             match parse_reserved(mut p) {
                 .Ok(pair) => {
                     for r in pair.0 {
-                        if r.0 < 0 || r.1 < r.0 {
+                        if r.0 < 1 || r.1 < r.0
+                                || r.1 > MAX_FIELD_NUMBER.to_i64() {
                             return .Err(p.error("invalid reserved range ${r.0} to ${r.1}"))
                         }
                         result.reserved_ranges.push((r.0.to_u64(), r.1.to_u64()))
@@ -1008,11 +1082,17 @@ fn parse_message_depth(mut p: Parser, depth: u64) -> Result<ProtoMessage, str> {
                 .Ok(_) => continue,
                 .Err(m) => break .Err(m.clone()),
             }
-        } else if p.at_ident("extensions") || p.at_ident("extend") {
-            // proto2 extension ranges/blocks: outside this subset, skipped
+        } else if p.at_ident("extensions") {
+            // proto2 extension ranges: outside this subset, skipped
             // so the rest of the schema still parses.
             p.advance()
             match skip_to_semicolon(mut p) {
+                .Ok(_) => continue,
+                .Err(m) => break .Err(m.clone()),
+            }
+        } else if p.at_ident("extend") {
+            p.advance()
+            match skip_extend_block(mut p) {
                 .Ok(_) => continue,
                 .Err(m) => break .Err(m.clone()),
             }
@@ -1152,9 +1232,22 @@ fn parse_service(mut p: Parser) -> Result<ProtoService, str> {
     }
 }
 
-/// Parse a whole .proto file.
+/// Parse a whole .proto file, bounded by MAX_PROTO_SOURCE_BYTES
+/// and MAX_PROTO_TOKENS.
 pub fn parse_proto(source: str) -> Result<ProtoFile, str> {
-    let toks = match tokenize(source) {
+    parse_proto_with_limits(source, MAX_PROTO_SOURCE_BYTES, MAX_PROTO_TOKENS)
+}
+
+/// parse_proto with explicit source/token bounds for callers whose
+/// legitimate schemas exceed the defaults. The bounds are checked
+/// before (source) and during (tokens) tokenisation, so an
+/// oversize schema is refused without allocating for it.
+pub fn parse_proto_with_limits(source: str, max_source_bytes: u64,
+        max_tokens: u64) -> Result<ProtoFile, str> {
+    if source.len() > max_source_bytes {
+        return .Err("proto source of ${source.len()} bytes exceeds the limit of ${max_source_bytes} bytes")
+    }
+    let toks = match tokenize(source, max_tokens) {
         .Ok(v) => v.clone(),
         .Err(m) => return .Err(m.clone()),
     }
@@ -1245,7 +1338,7 @@ pub fn parse_proto(source: str) -> Result<ProtoFile, str> {
             }
         } else if p.at_ident("extend") {
             p.advance()
-            match skip_to_semicolon(mut p) {
+            match skip_extend_block(mut p) {
                 .Ok(_) => continue,
                 .Err(m) => break .Err(m.clone()),
             }
