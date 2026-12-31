@@ -15,7 +15,13 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     w.field_int64(2, 150)
     w.field_string(3, "new")
     w.field_string(3, "gift")
-    let frame = encode_frame(w.bytes(), false)
+    let frame = match encode_frame_checked(w.bytes(), false, DEFAULT_MAX_MESSAGE_BYTES) {
+        .Ok(f) => f.clone(),
+        .Err(m) => {
+            std.sys.Stdio.write_out("frame error: ${m}\n")?
+            return
+        },
+    }
     std.sys.Stdio.write_out("frame: ${to_hex(frame)}\n")?
     // frame: 00000000130a036f2d311096011a036e65771a0467696674
 }

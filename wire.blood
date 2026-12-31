@@ -20,6 +20,14 @@ pub const MAX_FIELD_NUMBER: u64 = 536870911
 pub const RESERVED_FIELD_START: u64 = 19000
 pub const RESERVED_FIELD_END: u64 = 19999
 
+// Amplification bounds for untrusted messages: a 4 MiB message of tiny
+// varint fields would otherwise become millions of Field values, and a
+// caller decoding nested messages recursively needs a depth ceiling
+// (100 matches the protobuf reference limit).
+pub const DEFAULT_MAX_FIELDS_PER_MESSAGE: u64 = 10000
+pub const DEFAULT_MAX_PACKED_ELEMENTS: u64 = 1000000
+pub const DEFAULT_MAX_NESTING_DEPTH: u64 = 100
+
 pub fn valid_field_number(n: u64) -> bool {
     n >= 1 && n <= MAX_FIELD_NUMBER && !(n >= RESERVED_FIELD_START && n <= RESERVED_FIELD_END)
 }
@@ -445,13 +453,21 @@ pub fn Reader.skip(mut r: Reader, wire: u64) -> Result<(), str> {
 }
 
 // Packed payload decoders: `payload` is the length-delimited body.
+// Element counts are capped (DEFAULT_MAX_PACKED_ELEMENTS by default)
+// so a small payload cannot amplify into an unbounded Vec.
 
 pub fn decode_packed_varint(payload: [u8]) -> Result<Vec<u64>, str> {
+    decode_packed_varint_limit(payload, DEFAULT_MAX_PACKED_ELEMENTS)
+}
+
+pub fn decode_packed_varint_limit(payload: [u8], max_elements: u64) -> Result<Vec<u64>, str> {
     let r = Reader.of(payload)
     let out = Vec.new<u64>()
     loop {
         if r.eof() {
             break .Ok(out.clone())
+        } else if out.len() >= max_elements {
+            break .Err("packed field exceeds the limit of ${max_elements} elements")
         } else {
             match r.varint() {
                 .Ok(v) => {
@@ -465,8 +481,14 @@ pub fn decode_packed_varint(payload: [u8]) -> Result<Vec<u64>, str> {
 }
 
 pub fn decode_packed_fixed32(payload: [u8]) -> Result<Vec<u64>, str> {
+    decode_packed_fixed32_limit(payload, DEFAULT_MAX_PACKED_ELEMENTS)
+}
+
+pub fn decode_packed_fixed32_limit(payload: [u8], max_elements: u64) -> Result<Vec<u64>, str> {
     if payload.len() % 4 != 0 {
         .Err("packed fixed32 payload length ${payload.len()} is not a multiple of 4")
+    } else if payload.len() / 4 > max_elements {
+        .Err("packed field exceeds the limit of ${max_elements} elements")
     } else {
         let r = Reader.of(payload)
         let out = Vec.new<u64>()
@@ -487,8 +509,14 @@ pub fn decode_packed_fixed32(payload: [u8]) -> Result<Vec<u64>, str> {
 }
 
 pub fn decode_packed_fixed64(payload: [u8]) -> Result<Vec<u64>, str> {
+    decode_packed_fixed64_limit(payload, DEFAULT_MAX_PACKED_ELEMENTS)
+}
+
+pub fn decode_packed_fixed64_limit(payload: [u8], max_elements: u64) -> Result<Vec<u64>, str> {
     if payload.len() % 8 != 0 {
         .Err("packed fixed64 payload length ${payload.len()} is not a multiple of 8")
+    } else if payload.len() / 8 > max_elements {
+        .Err("packed field exceeds the limit of ${max_elements} elements")
     } else {
         let r = Reader.of(payload)
         let out = Vec.new<u64>()
@@ -559,13 +587,20 @@ pub fn field_wire_type(f: Field) -> u64 {
 
 /// Decode a whole message body into generic fields. Re-encoding the result
 /// with encode_fields reproduces the canonical encoding, so unknown fields
-/// survive a decode/encode round trip.
+/// survive a decode/encode round trip. Field count is capped at
+/// DEFAULT_MAX_FIELDS_PER_MESSAGE; use decode_fields_limit to choose.
 pub fn decode_fields(data: [u8]) -> Result<Vec<Field>, str> {
+    decode_fields_limit(data, DEFAULT_MAX_FIELDS_PER_MESSAGE)
+}
+
+pub fn decode_fields_limit(data: [u8], max_fields: u64) -> Result<Vec<Field>, str> {
     let r = Reader.of(data)
     let out = Vec.new<Field>()
     loop {
         if r.eof() {
             break .Ok(out.clone())
+        } else if out.len() >= max_fields {
+            break .Err("message exceeds the limit of ${max_fields} fields")
         } else {
             match r.tag() {
                 .Err(m) => break .Err(m.clone()),
@@ -608,6 +643,27 @@ pub fn decode_fields(data: [u8]) -> Result<Vec<Field>, str> {
                 },
             }
         }
+    }
+}
+
+/// Depth gate for callers decoding nested embedded messages: pass the
+/// current nesting depth (top-level message = 0) before recursing into
+/// a length-delimited field. Past `max_depth` this is an error, not a
+/// stack overflow. DEFAULT_MAX_NESTING_DEPTH (100) matches protobuf.
+pub fn check_nesting_depth(depth: u64, max_depth: u64) -> Result<(), str> {
+    if depth > max_depth {
+        .Err("message nesting depth ${depth} exceeds the limit of ${max_depth}")
+    } else {
+        .Ok(())
+    }
+}
+
+/// decode_fields with the nesting-depth gate applied first. Recursive
+/// decoders call this with depth + 1 for each embedded message level.
+pub fn decode_fields_at_depth(data: [u8], depth: u64, max_depth: u64) -> Result<Vec<Field>, str> {
+    match check_nesting_depth(depth, max_depth) {
+        .Err(m) => .Err(m.clone()),
+        .Ok(_) => decode_fields(data),
     }
 }
 

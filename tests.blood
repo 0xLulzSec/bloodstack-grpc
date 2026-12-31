@@ -385,13 +385,13 @@ test "grpc frame rejects bad flag and oversize" {
 test "incremental frame decoder handles split chunks" {
     let d = FrameDecoder.new()
     let whole = encode_frame(bytes_of("089601"), false)
-    d.push(whole.slice(0, 3))
+    assert err_text(d.push(whole.slice(0, 3))) == "OK"
     match d.take_frame() {
         .Ok(.None) => {},
         _ => assert false,
     }
     assert d.buffered() == 3
-    d.push(whole.slice(3, whole.len()))
+    assert err_text(d.push(whole.slice(3, whole.len()))) == "OK"
     match d.take_frame() {
         .Ok(.Some(frame)) => assert hex_of(frame.payload) == "089601",
         _ => assert false,
@@ -401,7 +401,7 @@ test "incremental frame decoder handles split chunks" {
     let both = Vec.new<u8>()
     for b in encode_frame(bytes_of("aa"), false) { both.push(b) }
     for b in encode_frame(bytes_of("bbcc"), false) { both.push(b) }
-    d.push(both)
+    assert err_text(d.push(both)) == "OK"
     match d.take_frame() {
         .Ok(.Some(frame)) => assert hex_of(frame.payload) == "aa",
         _ => assert false,
@@ -881,4 +881,323 @@ test "zigzag and sint at runtime values" {
         },
         .Err(_) => assert false,
     }
+}
+
+// ---------- hardening: metadata, deadline, framing, auth, wire caps ----------
+
+fn str_bytes(s: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for i in 0..s.len() { out.push(s.byte(i)) }
+    out
+}
+
+fn repeated_str(unit: str, count: u64) -> str {
+    let out = ""
+    for i in 0..count { out.push(unit) }
+    out
+}
+
+fn status_err_number<T>(r: Result<T, GrpcStatus>) -> u64 {
+    match r { .Ok(_) => 999, .Err(s) => status_number(s.code) }
+}
+
+test "metadata reserved keys, control bytes, and size caps are rejected" {
+    // R-1: user metadata must not spoof protocol keys.
+    assert err_text(encode_metadata("grpc-status", str_bytes("0"))) != "OK"
+    assert err_text(encode_metadata("grpc-timeout", str_bytes("1S"))) != "OK"
+    assert err_text(encode_metadata("grpc-encoding", str_bytes("gzip"))) != "OK"
+    // Header injection through CRLF / control bytes.
+    assert err_text(encode_metadata("x-test", str_bytes("a\r\nx-injected: y"))) != "OK"
+    assert err_text(encode_metadata("x-test", str_bytes("a\nb"))) != "OK"
+    assert err_text(decode_metadata_value("x-test", "a\r\nx: y")) != "OK"
+    // Canonical keys only on decode; uppercase is not normalised away.
+    assert err_text(decode_metadata_value("X-Test", "v")) != "OK"
+    assert err_text(decode_metadata_value("bad key", "v")) != "OK"
+    // Size caps: key, value.
+    assert err_text(encode_metadata(repeated_str("a", MAX_METADATA_KEY_BYTES + 1), str_bytes("v"))) != "OK"
+    assert err_text(encode_metadata("x-test", str_bytes(repeated_str("a", MAX_METADATA_VALUE_BYTES + 1)))) != "OK"
+    assert err_text(decode_metadata_value("x-test", repeated_str("a", MAX_METADATA_VALUE_BYTES + 1))) != "OK"
+    // Ordinary metadata still works.
+    match encode_metadata("x-request-id", str_bytes("abc-123")) {
+        .Ok(pair) => assert pair.1 == "abc-123",
+        .Err(_) => assert false,
+    }
+}
+
+test "metadata block validation catches duplicates and totals" {
+    let dup_auth = Vec.new<(str, str)>()
+    dup_auth.push(("authorization", "Bearer one"))
+    dup_auth.push(("authorization", "Bearer two"))
+    assert err_text(validate_metadata_pairs(dup_auth)) != "OK"
+    assert err_text(header_value_unique(dup_auth, "authorization")) != "OK"
+    assert header_values(dup_auth, "authorization").len() == 2
+
+    let dup_status = Vec.new<(str, str)>()
+    dup_status.push(("grpc-status", "0"))
+    dup_status.push(("grpc-status", "5"))
+    assert err_text(validate_metadata_pairs(dup_status)) != "OK"
+    assert err_text(parse_status(dup_status)) != "OK"
+
+    // Reserved keys: allowed inbound (trailers), refused for user metadata.
+    let trailers = Vec.new<(str, str)>()
+    trailers.push(("grpc-status", "0"))
+    assert err_text(validate_metadata_pairs(trailers)) == "OK"
+    assert err_text(validate_user_metadata(trailers)) != "OK"
+
+    // Multi-value ordinary keys stay legal.
+    let multi = Vec.new<(str, str)>()
+    multi.push(("x-tag", "a"))
+    multi.push(("x-tag", "b"))
+    assert err_text(validate_metadata_pairs(multi)) == "OK"
+
+    // Pair-count cap.
+    let many = Vec.new<(str, str)>()
+    for i in 0..MAX_METADATA_PAIRS + 1 { many.push(("x-tag", "v")) }
+    assert err_text(validate_metadata_pairs(many)) != "OK"
+
+    // Total-bytes cap even when each value is individually legal.
+    let heavy = Vec.new<(str, str)>()
+    for i in 0..5u64 { heavy.push(("x-blob", repeated_str("a", MAX_METADATA_VALUE_BYTES))) }
+    assert err_text(validate_metadata_pairs(heavy)) != "OK"
+
+    // Bad base64 in a -bin value, and non-canonical status values.
+    let bad_bin = Vec.new<(str, str)>()
+    bad_bin.push(("auth-bin", "YQ==YQ=="))
+    assert err_text(validate_metadata_pairs(bad_bin)) != "OK"
+    let padded_status = Vec.new<(str, str)>()
+    padded_status.push(("grpc-status", "05"))
+    assert err_text(parse_status(padded_status)) != "OK"
+    let spaced_status = Vec.new<(str, str)>()
+    spaced_status.push(("grpc-status", " 5"))
+    assert err_text(parse_status(spaced_status)) != "OK"
+}
+
+test "base64 padding is strict" {
+    assert err_text(base64_decode("YQ==YQ==")) != "OK"
+    assert err_text(base64_decode("=YQ=")) != "OK"
+    assert err_text(base64_decode("====")) != "OK"
+    assert err_text(base64_decode("YQ=")) != "OK"
+    assert err_text(base64_decode("YQ===")) != "OK"
+    // Non-zero trailing bits.
+    assert err_text(base64_decode("YR==")) != "OK"
+    assert err_text(base64_decode("YWJ=")) != "OK"
+    // Canonical padded and unpadded forms still decode.
+    match base64_decode("YQ==") {
+        .Ok(v) => assert hex_of(v) == "61",
+        .Err(_) => assert false,
+    }
+    match base64_decode("YQ") {
+        .Ok(v) => assert hex_of(v) == "61",
+        .Err(_) => assert false,
+    }
+    match base64_decode("YWI=") {
+        .Ok(v) => assert hex_of(v) == "6162",
+        .Err(_) => assert false,
+    }
+}
+
+test "deadline clamp, expiry, propagation, and checked timeout math" {
+    // Absurd client timeout is clamped to the server cap, not honoured.
+    match Deadline.from_header(1000000, .Some("99999999H"), 5000000, DEFAULT_MAX_TIMEOUT_MICROS) {
+        .Ok(d) => assert d.remaining_micros(1000000) == DEFAULT_MAX_TIMEOUT_MICROS,
+        .Err(_) => assert false,
+    }
+    match decode_timeout_micros_capped("2H", 3600000000) {
+        .Ok(_) => assert false,
+        .Err(_) => {},
+    }
+    // No header: server default. Malformed header: error.
+    match Deadline.from_header(0, .None, 5000000, DEFAULT_MAX_TIMEOUT_MICROS) {
+        .Ok(d) => assert d.remaining_micros(0) == 5000000,
+        .Err(_) => assert false,
+    }
+    assert err_text(Deadline.from_header(0, .Some("soon"), 5000000, DEFAULT_MAX_TIMEOUT_MICROS)) != "OK"
+    // Expiry gate reports DEADLINE_EXCEEDED (4) before a handler runs.
+    let d = Deadline.from_timeout(1000, 500, DEFAULT_MAX_TIMEOUT_MICROS)
+    assert !d.expired(1499)
+    assert d.expired(1500)
+    assert status_err_number(d.check(1499)) == 999
+    assert status_err_number(d.check(1500)) == 4
+    assert d.timeout_header(1000) == "500u"
+    // Propagation is min(parent, now + budget).
+    let child = d.propagate(1200, 10000)
+    assert child.remaining_micros(1200) == 300
+    let child2 = d.propagate(1200, 100)
+    assert child2.remaining_micros(1200) == 100
+    // Overflow saturates instead of wrapping to a tiny timeout.
+    assert encode_timeout_millis(18446744073709551615) == "99999999H"
+    assert encode_timeout_micros(18446744073709551615) == "99999999H"
+    // Non-canonical wire forms are rejected.
+    assert err_text(decode_timeout_micros(" 5S")) != "OK"
+    assert err_text(decode_timeout_micros("5S ")) != "OK"
+    assert err_text(decode_timeout_micros("05S")) != "OK"
+    assert err_text(decode_timeout_micros("+5S")) != "OK"
+    assert err_text(decode_timeout_micros("5 S")) != "OK"
+    // Exact sub-microsecond handling, capped before multiplying.
+    match decode_timeout_nanos_capped("500n", 1000000000) {
+        .Ok(v) => assert v == 500,
+        .Err(_) => assert false,
+    }
+    assert err_text(decode_timeout_nanos_capped("99999999H", 1000000000)) != "OK"
+}
+
+test "frame decoder buffer and batch caps" {
+    // Push past the buffered cap: error, and nothing is appended.
+    let d = FrameDecoder.with_limits(4, 16)
+    assert err_text(d.push(bytes_of("000000000401020304"))) == "OK"
+    assert d.buffered() == 9
+    assert err_text(d.push(bytes_of("000000000401020304"))) != "OK"
+    assert d.buffered() == 9
+    match d.take_frame() {
+        .Ok(.Some(frame)) => assert frame.payload.len() == 4,
+        _ => assert false,
+    }
+    // After draining, pushing works again.
+    assert err_text(d.push(bytes_of("0000000000"))) == "OK"
+
+    // Batch caps: frame count and total payload.
+    let stream = Vec.new<u8>()
+    for i in 0..4u64 {
+        for b in encode_frame(bytes_of("0102"), false) { stream.push(b) }
+    }
+    assert err_text(decode_frames_bounded(stream, DEFAULT_MAX_MESSAGE_BYTES, 3, 1024)) != "OK"
+    assert err_text(decode_frames_bounded(stream, DEFAULT_MAX_MESSAGE_BYTES, 10, 7)) != "OK"
+    match decode_frames_bounded(stream, DEFAULT_MAX_MESSAGE_BYTES, 10, 8) {
+        .Ok(frames) => assert frames.len() == 4,
+        .Err(_) => assert false,
+    }
+    // The default batch cap rejects a flood of empty frames.
+    let flood = Vec.new<u8>()
+    for i in 0..DEFAULT_MAX_FRAMES_PER_BATCH + 1 {
+        for b in encode_frame(bytes_of(""), false) { flood.push(b) }
+    }
+    assert err_text(decode_frames(flood)) != "OK"
+}
+
+test "method path and content type are strict" {
+    assert err_text(parse_method_path("/pkg./Method")) != "OK"
+    assert err_text(parse_method_path("/.Service/Method")) != "OK"
+    assert err_text(parse_method_path("/a b/Method")) != "OK"
+    assert err_text(parse_method_path("/%2e%2e/Method")) != "OK"
+    assert err_text(parse_method_path("/pkg.Service/Method%2Fevil")) != "OK"
+    assert err_text(parse_method_path("/pkg..Service/Method")) != "OK"
+    assert err_text(parse_method_path("/pkg.Service/9Method")) != "OK"
+    assert err_text(parse_method_path("/pkg.Service/Method/extra")) != "OK"
+    assert err_text(parse_method_path("//Method")) != "OK"
+    match parse_method_path("/shop.v1.Orders/GetOrder") {
+        .Ok(parts) => assert parts.0 == "shop.v1" && parts.1 == "Orders" && parts.2 == "GetOrder",
+        .Err(_) => assert false,
+    }
+    // Building a path cannot inject segments.
+    assert err_text(method_path_checked("pkg", "Svc/evil", "Method")) != "OK"
+    assert err_text(method_path_checked("pkg..x", "Svc", "Method")) != "OK"
+    assert method_path("pkg", "Svc/evil", "Method") == ""
+    assert method_path("shop.v1", "Orders", "GetOrder") == "/shop.v1.Orders/GetOrder"
+
+    assert is_grpc_content_type("application/grpc+proto")
+    assert is_grpc_content_type("application/grpc+json")
+    assert is_grpc_content_type("application/grpc; charset=utf-8")
+    assert !is_grpc_content_type("application/grpc+evil")
+    assert !is_grpc_content_type("application/grpc-website")
+    assert !is_grpc_content_type("application/grpc; boundary=x")
+    assert !is_grpc_content_type("application/grpcx")
+    assert is_grpc_web_content_type("application/grpc-web+proto")
+    assert is_grpc_web_content_type("application/grpc-web-text+proto")
+    assert !is_grpc_web_content_type("application/grpc-website")
+    assert !is_grpc_web_content_type("application/grpc-web+evil")
+}
+
+test "auth, compression, and tls gates" {
+    let no_auth = Vec.new<(str, str)>()
+    assert status_err_number(bearer_token(no_auth)) == 16
+    let dup_auth = Vec.new<(str, str)>()
+    dup_auth.push(("authorization", "Bearer one"))
+    dup_auth.push(("authorization", "Bearer two"))
+    assert status_err_number(bearer_token(dup_auth)) == 16
+    let basic = Vec.new<(str, str)>()
+    basic.push(("authorization", "Basic abc"))
+    assert status_err_number(bearer_token(basic)) == 16
+    let good = Vec.new<(str, str)>()
+    good.push(("authorization", "Bearer token-123"))
+    match bearer_token(good) {
+        .Ok(token) => assert token == "token-123",
+        .Err(_) => assert false,
+    }
+    let spaced = Vec.new<(str, str)>()
+    spaced.push(("authorization", "Bearer two words"))
+    assert status_err_number(bearer_token(spaced)) == 16
+
+    // No principal -> 16; wrong scope -> 7; right scope / method scope -> ok.
+    assert status_err_number(authorize_method(.None, "/pkg.Svc/Method", "read")) == 16
+    let scopes = Vec.new<str>()
+    scopes.push("read")
+    let principal = Principal { subject: "user-1", scopes: scopes }
+    assert status_err_number(authorize_method(.Some(principal.clone()), "/pkg.Svc/Method", "admin")) == 7
+    assert status_err_number(authorize_method(.Some(principal), "/pkg.Svc/Method", "read")) == 999
+    let method_scopes = Vec.new<str>()
+    method_scopes.push("/pkg.Svc/Method")
+    let by_method = Principal { subject: "svc", scopes: method_scopes }
+    assert status_err_number(authorize_method(.Some(by_method), "/pkg.Svc/Method", "admin")) == 999
+
+    // Compressed frames need a negotiated encoding; decompressed size capped.
+    let accepted = Vec.new<str>()
+    accepted.push("gzip")
+    assert status_err_number(check_frame_compression(true, .None, accepted)) == 12
+    assert status_err_number(check_frame_compression(true, .Some("identity"), accepted)) == 12
+    assert status_err_number(check_frame_compression(true, .Some("br"), accepted)) == 12
+    assert status_err_number(check_frame_compression(true, .Some("gzip"), accepted)) == 999
+    assert status_err_number(check_frame_compression(false, .None, accepted)) == 999
+    assert status_err_number(check_decompressed_size(DEFAULT_MAX_MESSAGE_BYTES + 1, DEFAULT_MAX_MESSAGE_BYTES)) == 8
+    assert status_err_number(check_decompressed_size(10, DEFAULT_MAX_MESSAGE_BYTES)) == 999
+
+    // TLS everywhere except exact loopback.
+    assert status_err_number(require_tls("api.example.com", false)) == 16
+    assert status_err_number(require_tls("api.example.com", true)) == 999
+    assert status_err_number(require_tls("localhost", false)) == 999
+    assert status_err_number(require_tls("127.0.0.1", false)) == 999
+    assert status_err_number(require_tls("[::1]", false)) == 999
+    assert status_err_number(require_tls("localhost.evil.example", false)) == 16
+    assert status_err_number(require_tls("127.0.0.1.evil.example", false)) == 16
+}
+
+test "wire field count, packed count, and nesting depth caps" {
+    // Many tiny fields: default cap rejects, explicit larger cap admits.
+    let w = Writer.new()
+    for i in 0..DEFAULT_MAX_FIELDS_PER_MESSAGE + 1 { w.field_uint64(1, 1) }
+    assert err_text(decode_fields(w.bytes())) != "OK"
+    match decode_fields_limit(w.bytes(), DEFAULT_MAX_FIELDS_PER_MESSAGE + 1) {
+        .Ok(fields) => assert fields.len() == DEFAULT_MAX_FIELDS_PER_MESSAGE + 1,
+        .Err(_) => assert false,
+    }
+    assert err_text(decode_fields_limit(w.bytes(), 10)) != "OK"
+
+    // Packed element cap.
+    assert err_text(decode_packed_varint_limit(bytes_of("01020304"), 3)) != "OK"
+    assert err_text(decode_packed_fixed32_limit(bytes_of("0100000002000000"), 1)) != "OK"
+    assert err_text(decode_packed_fixed64_limit(bytes_of("01000000000000000200000000000000"), 1)) != "OK"
+
+    // Nesting: 150 levels of embedded message must error at the depth
+    // cap while walking iteratively, never overflow the stack.
+    assert err_text(check_nesting_depth(1000, DEFAULT_MAX_NESTING_DEPTH)) != "OK"
+    assert err_text(check_nesting_depth(DEFAULT_MAX_NESTING_DEPTH, DEFAULT_MAX_NESTING_DEPTH)) == "OK"
+    let payload = Vec.new<u8>()
+    let built = loop (level: u64 = 0, cur: Vec<u8> = payload) {
+        if level >= 150 {
+            break cur.clone()
+        } else {
+            let inner = Writer.new()
+            inner.field_message(1, cur)
+            continue(level + 1, inner.bytes())
+        }
+    }
+    let stopped_at = loop (depth: u64 = 0, cur: Vec<u8> = built) {
+        match decode_fields_at_depth(cur, depth, DEFAULT_MAX_NESTING_DEPTH) {
+            .Err(_) => break depth,
+            .Ok(fields) => match first_bytes(fields, 1) {
+                .Some(next) => continue(depth + 1, next),
+                .None => break 9999,
+            },
+        }
+    }
+    assert stopped_at == DEFAULT_MAX_NESTING_DEPTH + 1
 }
