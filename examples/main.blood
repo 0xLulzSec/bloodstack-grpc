@@ -1,0 +1,61 @@
+namespace bloodstack_grpc
+
+// Example program: parse a schema, print its dispatch table, encode one
+// message, wrap it in a gRPC frame, decode it back, and finish with the
+// status trailers a server would send.
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let schema = r#"
+syntax = "proto3";
+package shop.v1;
+message Order { string id = 1; int64 total_cents = 2; repeated string tags = 3; }
+message GetOrderRequest { string id = 1; }
+service Orders {
+  rpc GetOrder(GetOrderRequest) returns (Order);
+  rpc WatchOrders(GetOrderRequest) returns (stream Order);
+}
+"#
+    let file = match parse_proto(schema) {
+        .Ok(f) => f.clone(),
+        .Err(m) => {
+            std.sys.Stdio.write_out("schema error: ${m}\n")?
+            return
+        },
+    }
+    let problems = validate_proto(file)
+    std.sys.Stdio.write_out("package ${file.package}, ${file.messages.len()} messages, ${problems.len()} schema problems\n")?
+    for row in dispatch_table(file) {
+        std.sys.Stdio.write_out("${row.0}  ${row.1} -> ${row.2}  (${row.3})\n")?
+    }
+
+    // Order { id: "o-1", total_cents: 150, tags: ["new", "gift"] }
+    let w = Writer.new()
+    w.field_string(1, "o-1")
+    w.field_int64(2, 150)
+    w.field_string(3, "new")
+    w.field_string(3, "gift")
+    let frame = encode_frame(w.bytes(), false)
+    std.sys.Stdio.write_out("frame: ${to_hex(frame)}\n")?
+
+    match decode_frames(frame) {
+        .Err(m) => std.sys.Stdio.write_out("frame error: ${m}\n")?,
+        .Ok(frames) => match decode_fields(frames[0].payload) {
+            .Err(m) => std.sys.Stdio.write_out("message error: ${m}\n")?,
+            .Ok(fields) => {
+                let id = match first_string(fields, 1) {
+                    .Ok(.Some(s)) => s.clone(),
+                    _ => "?",
+                }
+                let total = match first_varint(fields, 2) {
+                    .Some(v) => as_int64(v),
+                    .None => 0,
+                }
+                std.sys.Stdio.write_out("decoded order ${id}, total_cents=${total}, ${fields.len()} fields on the wire\n")?
+            },
+        },
+    }
+
+    for pair in status_trailers(GrpcStatus.ok()) {
+        std.sys.Stdio.write_out("trailer ${pair.0}: ${pair.1}\n")?
+    }
+}

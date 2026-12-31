@@ -1,0 +1,682 @@
+namespace bloodstack_grpc
+
+// gRPC message framing, status codes, trailers, metadata rules, timeout
+// header values, and method paths.
+//
+// Transport scope, stated plainly: this package works at the message layer.
+// It encodes and decodes the 5-byte length-prefixed frames that travel
+// inside HTTP/2 DATA frames, and it builds and parses the header/trailer
+// values gRPC defines. It does not open sockets and does not implement
+// HTTP/2 itself: no HPACK header compression, no stream multiplexing, no
+// flow control, no TLS or ALPN negotiation. Pair it with an HTTP/2
+// transport (or an in-process channel, or a test harness) that moves
+// frames and header pairs; this package supplies everything above that
+// line. The compression flag in each frame is carried faithfully, while
+// compressing or decompressing the payload itself (gzip and friends) is
+// the caller's step, negotiated through grpc-encoding metadata.
+
+pub const DEFAULT_MAX_MESSAGE_BYTES: u64 = 4194304
+pub const GRPC_CONTENT_TYPE: str = "application/grpc"
+pub const GRPC_PROTO_CONTENT_TYPE: str = "application/grpc+proto"
+
+// ---------- length-prefixed message frames ----------
+
+pub struct GrpcFrame {
+    compressed: bool
+    payload: Vec<u8>
+}
+
+/// One frame: 1 compression-flag byte, 4-byte big-endian length, payload.
+pub fn encode_frame(payload: [u8], compressed: bool) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(5 + payload.len())
+    out.push(if compressed { 1 } else { 0 })
+    for i in 0..4u64 {
+        out.push(((payload.len() >> ((3 - i) * 8)) & 255).to_u8())
+    }
+    for b in payload { out.push(b) }
+    out
+}
+
+pub fn encode_frame_checked(payload: [u8], compressed: bool, max_bytes: u64) -> Result<Vec<u8>, str> {
+    if payload.len() > max_bytes {
+        .Err("message of ${payload.len()} bytes exceeds the limit of ${max_bytes} bytes")
+    } else if payload.len() > 4294967295 {
+        .Err("message of ${payload.len()} bytes exceeds the 32-bit frame length")
+    } else {
+        .Ok(encode_frame(payload, compressed))
+    }
+}
+
+/// Decode one frame from the front of `data`.
+/// Returns (frame, bytes_consumed) so callers can walk a stream buffer.
+pub fn decode_frame(data: [u8]) -> Result<(GrpcFrame, u64), str> {
+    decode_frame_limit(data, DEFAULT_MAX_MESSAGE_BYTES)
+}
+
+pub fn decode_frame_limit(data: [u8], max_bytes: u64) -> Result<(GrpcFrame, u64), str> {
+    if data.len() < 5 {
+        .Err("incomplete frame header: ${data.len()} of 5 bytes available")
+    } else if data[0] > 1 {
+        .Err("invalid compression flag ${data[0]} (expected 0 or 1)")
+    } else {
+        let n = (data[1].to_u64() << 24) | (data[2].to_u64() << 16)
+            | (data[3].to_u64() << 8) | data[4].to_u64()
+        if n > max_bytes {
+            .Err("frame payload of ${n} bytes exceeds the limit of ${max_bytes} bytes")
+        } else if data.len() < 5 + n {
+            .Err("incomplete frame payload: ${data.len() - 5} of ${n} bytes available")
+        } else {
+            .Ok((GrpcFrame {
+                compressed: data[0] == 1,
+                payload: data[5..5 + n].to_vec(),
+            }, 5 + n))
+        }
+    }
+}
+
+/// Decode every frame in `data`; trailing partial bytes are an error.
+pub fn decode_frames(data: [u8]) -> Result<Vec<GrpcFrame>, str> {
+    decode_frames_limit(data, DEFAULT_MAX_MESSAGE_BYTES)
+}
+
+pub fn decode_frames_limit(data: [u8], max_bytes: u64) -> Result<Vec<GrpcFrame>, str> {
+    let out = Vec.new<GrpcFrame>()
+    loop (pos: u64 = 0) {
+        if pos >= data.len() {
+            break .Ok(out.clone())
+        } else {
+            match decode_frame_limit(data[pos..data.len()], max_bytes) {
+                .Ok(pair) => {
+                    out.push(pair.0)
+                    continue(pos + pair.1)
+                },
+                .Err(m) => break .Err(m.clone()),
+            }
+        }
+    }
+}
+
+/// Incremental decoder for stream chunks that may split a frame anywhere.
+/// Feed bytes with push, then call take_frame until it returns .None.
+pub struct FrameDecoder {
+    buf: Vec<u8>
+    max_bytes: u64
+}
+
+pub fn FrameDecoder.new() -> FrameDecoder {
+    FrameDecoder { buf: Vec.new<u8>(), max_bytes: DEFAULT_MAX_MESSAGE_BYTES }
+}
+
+pub fn FrameDecoder.with_limit(max_bytes: u64) -> FrameDecoder {
+    FrameDecoder { buf: Vec.new<u8>(), max_bytes: max_bytes }
+}
+
+pub fn FrameDecoder.buffered(d: FrameDecoder) -> u64 { d.buf.len() }
+
+pub fn FrameDecoder.push(mut d: FrameDecoder, data: [u8]) {
+    for b in data { d.buf.push(b) }
+}
+
+/// .None means more bytes are needed; .Err means the stream is malformed
+/// (bad flag, or a declared length above the limit) and cannot resync.
+pub fn FrameDecoder.take_frame(mut d: FrameDecoder) -> Result<Option<GrpcFrame>, str> {
+    if d.buf.len() < 5 {
+        .Ok(.None)
+    } else if d.buf[0] > 1 {
+        .Err("invalid compression flag ${d.buf[0]} (expected 0 or 1)")
+    } else {
+        let n = (d.buf[1].to_u64() << 24) | (d.buf[2].to_u64() << 16)
+            | (d.buf[3].to_u64() << 8) | d.buf[4].to_u64()
+        if n > d.max_bytes {
+            .Err("frame payload of ${n} bytes exceeds the limit of ${d.max_bytes} bytes")
+        } else if d.buf.len() < 5 + n {
+            .Ok(.None)
+        } else {
+            let frame = GrpcFrame {
+                compressed: d.buf[0] == 1,
+                payload: d.buf.slice(5, 5 + n),
+            }
+            d.buf = d.buf.slice(5 + n, d.buf.len())
+            .Ok(.Some(frame))
+        }
+    }
+}
+
+// ---------- status codes ----------
+
+pub enum StatusCode {
+    Ok
+    Cancelled
+    Unknown
+    InvalidArgument
+    DeadlineExceeded
+    NotFound
+    AlreadyExists
+    PermissionDenied
+    ResourceExhausted
+    FailedPrecondition
+    Aborted
+    OutOfRange
+    Unimplemented
+    Internal
+    Unavailable
+    DataLoss
+    Unauthenticated
+}
+
+pub fn status_number(code: StatusCode) -> u64 {
+    match code {
+        .Ok => 0,
+        .Cancelled => 1,
+        .Unknown => 2,
+        .InvalidArgument => 3,
+        .DeadlineExceeded => 4,
+        .NotFound => 5,
+        .AlreadyExists => 6,
+        .PermissionDenied => 7,
+        .ResourceExhausted => 8,
+        .FailedPrecondition => 9,
+        .Aborted => 10,
+        .OutOfRange => 11,
+        .Unimplemented => 12,
+        .Internal => 13,
+        .Unavailable => 14,
+        .DataLoss => 15,
+        .Unauthenticated => 16,
+    }
+}
+
+pub fn status_from_number(n: u64) -> Option<StatusCode> {
+    if n == 0 { .Some(.Ok) }
+    else if n == 1 { .Some(.Cancelled) }
+    else if n == 2 { .Some(.Unknown) }
+    else if n == 3 { .Some(.InvalidArgument) }
+    else if n == 4 { .Some(.DeadlineExceeded) }
+    else if n == 5 { .Some(.NotFound) }
+    else if n == 6 { .Some(.AlreadyExists) }
+    else if n == 7 { .Some(.PermissionDenied) }
+    else if n == 8 { .Some(.ResourceExhausted) }
+    else if n == 9 { .Some(.FailedPrecondition) }
+    else if n == 10 { .Some(.Aborted) }
+    else if n == 11 { .Some(.OutOfRange) }
+    else if n == 12 { .Some(.Unimplemented) }
+    else if n == 13 { .Some(.Internal) }
+    else if n == 14 { .Some(.Unavailable) }
+    else if n == 15 { .Some(.DataLoss) }
+    else if n == 16 { .Some(.Unauthenticated) }
+    else { .None }
+}
+
+pub fn status_name(code: StatusCode) -> str {
+    match code {
+        .Ok => "OK",
+        .Cancelled => "CANCELLED",
+        .Unknown => "UNKNOWN",
+        .InvalidArgument => "INVALID_ARGUMENT",
+        .DeadlineExceeded => "DEADLINE_EXCEEDED",
+        .NotFound => "NOT_FOUND",
+        .AlreadyExists => "ALREADY_EXISTS",
+        .PermissionDenied => "PERMISSION_DENIED",
+        .ResourceExhausted => "RESOURCE_EXHAUSTED",
+        .FailedPrecondition => "FAILED_PRECONDITION",
+        .Aborted => "ABORTED",
+        .OutOfRange => "OUT_OF_RANGE",
+        .Unimplemented => "UNIMPLEMENTED",
+        .Internal => "INTERNAL",
+        .Unavailable => "UNAVAILABLE",
+        .DataLoss => "DATA_LOSS",
+        .Unauthenticated => "UNAUTHENTICATED",
+    }
+}
+
+pub fn status_from_name(name: str) -> Option<StatusCode> {
+    loop (n: u64 = 0) {
+        if n > 16 {
+            break .None
+        } else {
+            match status_from_number(n) {
+                .Some(code) => if status_name(code) == name {
+                    break .Some(code)
+                } else {
+                    continue(n + 1)
+                },
+                .None => continue(n + 1),
+            }
+        }
+    }
+}
+
+pub struct GrpcStatus {
+    code: StatusCode
+    message: str
+}
+
+pub fn GrpcStatus.new(code: StatusCode, message: str) -> GrpcStatus {
+    GrpcStatus { code: code.clone(), message: message.clone() }
+}
+
+pub fn GrpcStatus.ok() -> GrpcStatus {
+    GrpcStatus { code: .Ok, message: "" }
+}
+
+pub fn GrpcStatus.is_ok(s: GrpcStatus) -> bool {
+    status_number(s.code) == 0
+}
+
+// grpc-message percent-encoding: bytes outside 0x20..0x7E, plus '%' itself,
+// become %XX with uppercase hex.
+pub fn grpc_message_encode(message: str) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    for i in 0..message.len() {
+        let b = message.byte(i).to_u64()
+        if b >= 32 && b <= 126 && b != 37 {
+            out.push(message[i..i + 1])
+        } else {
+            out.push("%")
+            out.push(digits[b >> 4..(b >> 4) + 1])
+            out.push(digits[b & 15..(b & 15) + 1])
+        }
+    }
+    out
+}
+
+pub fn grpc_message_decode(encoded: str) -> Result<str, str> {
+    let bytes = Vec.new<u8>()
+    loop (i: u64 = 0) {
+        if i >= encoded.len() {
+            break try { .Ok(std.text.from_utf8(bytes)?) }
+                catch { std.Malformed { .. } => .Err("grpc-message is not valid UTF-8 after percent-decoding") }
+        } else if encoded.byte(i) == 37 {
+            if i + 2 >= encoded.len() {
+                break .Err("truncated percent escape in grpc-message")
+            } else {
+                let hi = hex_value(encoded.byte(i + 1))
+                let lo = hex_value(encoded.byte(i + 2))
+                if hi < 0 || lo < 0 {
+                    break .Err("invalid percent escape in grpc-message")
+                } else {
+                    bytes.push((hi * 16 + lo).to_u8())
+                    continue(i + 3)
+                }
+            }
+        } else {
+            bytes.push(encoded.byte(i))
+            continue(i + 1)
+        }
+    }
+}
+
+/// Trailer pairs for a finished call, in wire order. An empty message is
+/// left out, as reference implementations do.
+pub fn status_trailers(status: GrpcStatus) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    out.push(("grpc-status", "${status_number(status.code)}"))
+    if !status.message.is_empty() {
+        out.push(("grpc-message", grpc_message_encode(status.message)))
+    }
+    out
+}
+
+fn ascii_lower(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            let one = Vec.new<u8>()
+            one.push(b + 32)
+            out.push(try { std.text.from_utf8(one)? } catch { std.Malformed { .. } => "" })
+        } else {
+            out.push(s[i..i + 1])
+        }
+    }
+    out
+}
+
+pub fn header_value(pairs: Vec<(str, str)>, name: str) -> Option<str> {
+    let wanted = ascii_lower(name)
+    loop (i: u64 = 0) {
+        if i >= pairs.len() {
+            break .None
+        } else if ascii_lower(pairs[i].0) == wanted {
+            break .Some(pairs[i].1.clone())
+        } else {
+            continue(i + 1)
+        }
+    }
+}
+
+/// Read the final status out of trailer pairs (or a trailers-only header
+/// block). A block with no grpc-status is an error, never a silent OK.
+pub fn parse_status(pairs: Vec<(str, str)>) -> Result<GrpcStatus, str> {
+    match header_value(pairs, "grpc-status") {
+        .None => .Err("no grpc-status in trailer block"),
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            let parsed = try { std.num.parse_u64(trimmed)? }
+                catch { std.Malformed { .. } => 999, std.Overflow {} => 999 }
+            match status_from_number(parsed) {
+                .None => .Err("unknown grpc-status value \"${raw}\""),
+                .Some(code) => match header_value(pairs, "grpc-message") {
+                    .None => .Ok(GrpcStatus.new(code, "")),
+                    .Some(encoded) => match grpc_message_decode(encoded) {
+                        .Ok(message) => .Ok(GrpcStatus.new(code, message)),
+                        .Err(m) => .Err(m.clone()),
+                    },
+                },
+            }
+        },
+    }
+}
+
+/// True when a header block already carries grpc-status, which is how a
+/// trailers-only response (an error before any message) is recognised.
+pub fn is_trailers_only(pairs: Vec<(str, str)>) -> bool {
+    header_value(pairs, "grpc-status").is_some()
+}
+
+// ---------- content type and method path ----------
+
+pub fn is_grpc_content_type(value: str) -> bool {
+    let v = ascii_lower(value.trim())
+    v == "application/grpc" || v.starts_with("application/grpc+")
+        || v.starts_with("application/grpc;")
+}
+
+pub fn is_grpc_web_content_type(value: str) -> bool {
+    let v = ascii_lower(value.trim())
+    v.starts_with("application/grpc-web")
+}
+
+/// "/package.Service/Method", or "/Service/Method" with an empty package.
+pub fn method_path(package: str, service: str, method: str) -> str {
+    if package.is_empty() {
+        "/${service}/${method}"
+    } else {
+        "/${package}.${service}/${method}"
+    }
+}
+
+/// Inverse of method_path: returns (package, service, method).
+pub fn parse_method_path(path: str) -> Result<(str, str, str), str> {
+    if !path.starts_with("/") {
+        .Err("method path \"${path}\" does not start with /")
+    } else {
+        let rest = path[1..path.len()].clone()
+        let parts = rest.split("/")
+        if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
+            .Err("method path \"${path}\" is not of the form /package.Service/Method")
+        } else {
+            let service_part = parts[0].clone()
+            let method = parts[1].clone()
+            match find_last_byte(service_part, 46) {
+                .None => .Ok(("", service_part, method)),
+                .Some(dot) => .Ok((
+                    service_part[0..dot].clone(),
+                    service_part[dot + 1..service_part.len()].clone(),
+                    method,
+                )),
+            }
+        }
+    }
+}
+
+fn find_last_byte(s: str, byte: u8) -> Option<u64> {
+    loop (i: u64 = s.len()) {
+        if i == 0 {
+            break .None
+        } else if s.byte(i - 1) == byte {
+            break .Some(i - 1)
+        } else {
+            continue(i - 1)
+        }
+    }
+}
+
+// ---------- grpc-timeout header ----------
+// Value is at most 8 digits plus a unit: H, M, S, m (milli), u (micro),
+// n (nano). Encoding picks the coarsest unit that keeps the value exact
+// where possible, rounding up so a deadline never shrinks.
+
+pub fn encode_timeout_micros(micros: u64) -> str {
+    if micros == 0 {
+        "0n"
+    } else if micros % 3600000000 == 0 && micros / 3600000000 <= 99999999 {
+        "${micros / 3600000000}H"
+    } else if micros % 60000000 == 0 && micros / 60000000 <= 99999999 {
+        "${micros / 60000000}M"
+    } else if micros % 1000000 == 0 && micros / 1000000 <= 99999999 {
+        "${micros / 1000000}S"
+    } else if micros % 1000 == 0 && micros / 1000 <= 99999999 {
+        "${micros / 1000}m"
+    } else if micros <= 99999999 {
+        "${micros}u"
+    } else {
+        // Too large for microsecond digits: round up to whole seconds,
+        // capped at the largest 8-digit hour value.
+        let secs = (micros + 999999) / 1000000
+        if secs <= 99999999 {
+            "${secs}S"
+        } else {
+            "99999999H"
+        }
+    }
+}
+
+pub fn encode_timeout_millis(millis: u64) -> str {
+    encode_timeout_micros(millis * 1000)
+}
+
+pub fn decode_timeout_micros(value: str) -> Result<u64, str> {
+    let v = value.trim()
+    if v.len() < 2 || v.len() > 9 {
+        .Err("invalid grpc-timeout value \"${value}\"")
+    } else {
+        let unit = v.byte(v.len() - 1)
+        let digits = v[0..v.len() - 1]
+        let amount = try { std.num.parse_u64(digits)? }
+            catch { std.Malformed { .. } => 18446744073709551615, std.Overflow {} => 18446744073709551615 }
+        if amount == 18446744073709551615 {
+            .Err("invalid grpc-timeout value \"${value}\"")
+        } else if unit == 72 {
+            .Ok(amount * 3600000000)
+        } else if unit == 77 {
+            .Ok(amount * 60000000)
+        } else if unit == 83 {
+            .Ok(amount * 1000000)
+        } else if unit == 109 {
+            .Ok(amount * 1000)
+        } else if unit == 117 {
+            .Ok(amount)
+        } else if unit == 110 {
+            .Ok((amount + 999) / 1000)
+        } else {
+            .Err("unknown grpc-timeout unit in \"${value}\"")
+        }
+    }
+}
+
+// ---------- metadata ----------
+// Keys are lowercase ASCII letters, digits, '-', '_' and '.'; keys ending
+// in "-bin" carry binary values, base64-encoded on the wire. Keys starting
+// with "grpc-" are reserved for the protocol itself.
+
+pub fn valid_metadata_key(key: str) -> bool {
+    if key.is_empty() {
+        false
+    } else {
+        loop (i: u64 = 0) {
+            if i >= key.len() {
+                break true
+            } else {
+                let b = key.byte(i)
+                let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+                    || b == 45 || b == 95 || b == 46
+                if ok { continue(i + 1) } else { break false }
+            }
+        }
+    }
+}
+
+pub fn is_binary_metadata_key(key: str) -> bool {
+    key.ends_with("-bin")
+}
+
+pub fn is_reserved_metadata_key(key: str) -> bool {
+    key.starts_with("grpc-")
+}
+
+pub fn base64_encode(data: [u8]) -> str {
+    let digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out = ""
+    loop (i: u64 = 0) {
+        if i >= data.len() {
+            break out.clone()
+        } else {
+            let b0 = data[i].to_u64()
+            let has1 = i + 1 < data.len()
+            let has2 = i + 2 < data.len()
+            let b1 = if has1 { data[i + 1].to_u64() } else { 0 }
+            let b2 = if has2 { data[i + 2].to_u64() } else { 0 }
+            out.push(digits[b0 >> 2..(b0 >> 2) + 1])
+            out.push(digits[((b0 & 3) << 4) | (b1 >> 4)..(((b0 & 3) << 4) | (b1 >> 4)) + 1])
+            if has1 {
+                out.push(digits[((b1 & 15) << 2) | (b2 >> 6)..(((b1 & 15) << 2) | (b2 >> 6)) + 1])
+            } else {
+                out.push("=")
+            }
+            if has2 {
+                out.push(digits[b2 & 63..(b2 & 63) + 1])
+            } else {
+                out.push("=")
+            }
+            continue(i + 3)
+        }
+    }
+}
+
+fn base64_value(b: u8) -> i64 {
+    if b >= 65 && b <= 90 { (b - 65).to_i64() }
+    else if b >= 97 && b <= 122 { (b - 71).to_i64() }
+    else if b >= 48 && b <= 57 { (b + 4).to_i64() }
+    else if b == 43 { 62 }
+    else if b == 47 { 63 }
+    else { -1 }
+}
+
+/// Accepts padded and unpadded input, as gRPC binary metadata allows both.
+pub fn base64_decode(s: str) -> Result<Vec<u8>, str> {
+    let clean = ""
+    for i in 0..s.len() {
+        if s.byte(i) != 61 { clean.push(s[i..i + 1]) }
+    }
+    if clean.len() % 4 == 1 {
+        .Err("invalid base64 length ${s.len()}")
+    } else {
+        let out = Vec.new<u8>()
+        loop (i: u64 = 0, acc: u64 = 0, nbits: u64 = 0) {
+            if i >= clean.len() {
+                break .Ok(out.clone())
+            } else {
+                let v = base64_value(clean.byte(i))
+                if v < 0 {
+                    break .Err("invalid base64 character at offset ${i}")
+                } else {
+                    let acc2 = (acc << 6) | v.to_u64()
+                    let nbits2 = nbits + 6
+                    if nbits2 >= 8 {
+                        let shift = nbits2 - 8
+                        out.push(((acc2 >> shift) & 255).to_u8())
+                        continue(i + 1, acc2 & ((1 << shift) - 1), shift)
+                    } else {
+                        continue(i + 1, acc2, nbits2)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Encode one metadata pair for the wire, validating the key and applying
+/// base64 for "-bin" keys. `value` is raw bytes for binary keys and UTF-8
+/// text otherwise.
+pub fn encode_metadata(key: str, value: [u8]) -> Result<(str, str), str> {
+    if !valid_metadata_key(key) {
+        .Err("invalid metadata key \"${key}\" (lowercase letters, digits, '-', '_', '.' only)")
+    } else if is_binary_metadata_key(key) {
+        .Ok((key.clone(), base64_encode(value)))
+    } else {
+        try { .Ok((key.clone(), std.text.from_utf8(value.to_vec())?)) }
+            catch { std.Malformed { .. } => .Err("metadata value for \"${key}\" is not valid UTF-8; use a -bin key for binary data") }
+    }
+}
+
+pub fn decode_metadata_value(key: str, value: str) -> Result<Vec<u8>, str> {
+    if is_binary_metadata_key(key) {
+        base64_decode(value)
+    } else {
+        let out = Vec.new<u8>()
+        for i in 0..value.len() { out.push(value.byte(i)) }
+        .Ok(out)
+    }
+}
+
+// ---------- well-known message shapes ----------
+// google.protobuf.Timestamp and Duration are both { int64 seconds = 1;
+// int32 nanos = 2; } on the wire. These helpers cover that shape without
+// pulling in a schema.
+
+pub fn encode_timestamp(seconds: i64, nanos: i64) -> Vec<u8> {
+    let w = Writer.new()
+    if seconds != 0 { w.field_int64(1, seconds) }
+    if nanos != 0 { w.field_int32(2, nanos) }
+    w.bytes()
+}
+
+pub fn decode_timestamp(data: [u8]) -> Result<(i64, i64), str> {
+    match decode_fields(data) {
+        .Err(m) => .Err(m.clone()),
+        .Ok(fields) => {
+            let seconds = match first_varint(fields, 1) {
+                .Some(v) => as_int64(v),
+                .None => 0,
+            }
+            let nanos = match first_varint(fields, 2) {
+                .Some(v) => as_int32(v),
+                .None => 0,
+            }
+            if nanos < 0 || nanos > 999999999 {
+                .Err("timestamp nanos ${nanos} outside 0..999999999")
+            } else {
+                .Ok((seconds, nanos))
+            }
+        },
+    }
+}
+
+pub fn encode_duration(seconds: i64, nanos: i64) -> Vec<u8> {
+    encode_timestamp(seconds, nanos)
+}
+
+pub fn decode_duration(data: [u8]) -> Result<(i64, i64), str> {
+    match decode_fields(data) {
+        .Err(m) => .Err(m.clone()),
+        .Ok(fields) => {
+            let seconds = match first_varint(fields, 1) {
+                .Some(v) => as_int64(v),
+                .None => 0,
+            }
+            let nanos = match first_varint(fields, 2) {
+                .Some(v) => as_int32(v),
+                .None => 0,
+            }
+            if nanos < -999999999 || nanos > 999999999 {
+                .Err("duration nanos ${nanos} outside -999999999..999999999")
+            } else if (seconds > 0 && nanos < 0) || (seconds < 0 && nanos > 0) {
+                .Err("duration seconds and nanos have opposite signs")
+            } else {
+                .Ok((seconds, nanos))
+            }
+        },
+    }
+}

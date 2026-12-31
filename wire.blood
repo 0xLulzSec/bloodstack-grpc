@@ -1,0 +1,733 @@
+namespace bloodstack_grpc
+
+// Protocol Buffers wire format: varint, zigzag, fixed32/64, float/double,
+// length-delimited bytes/string/message, and packed repeated fields.
+// Encoding follows the canonical protobuf encoding guide; decoding is
+// strict about truncation, overlong varints, field number 0, field numbers
+// above 2^29-1, and unknown wire types. Non-canonical (padded) varints of
+// at most 10 bytes are accepted, matching reference decoders.
+// Proto2 groups (wire types 3 and 4) are rejected with an error: they are
+// deprecated and outside this package's scope.
+
+pub const WIRE_VARINT: u64 = 0
+pub const WIRE_FIXED64: u64 = 1
+pub const WIRE_LEN: u64 = 2
+pub const WIRE_SGROUP: u64 = 3
+pub const WIRE_EGROUP: u64 = 4
+pub const WIRE_FIXED32: u64 = 5
+
+pub const MAX_FIELD_NUMBER: u64 = 536870911
+pub const RESERVED_FIELD_START: u64 = 19000
+pub const RESERVED_FIELD_END: u64 = 19999
+
+pub fn valid_field_number(n: u64) -> bool {
+    n >= 1 && n <= MAX_FIELD_NUMBER && !(n >= RESERVED_FIELD_START && n <= RESERVED_FIELD_END)
+}
+
+pub fn valid_wire_type(w: u64) -> bool {
+    w == WIRE_VARINT || w == WIRE_FIXED64 || w == WIRE_LEN || w == WIRE_FIXED32
+}
+
+// ---------- varint primitives ----------
+
+pub fn encode_varint(v: u64) -> Vec<u8> {
+    let w = Writer.new()
+    w.varint(v)
+    w.bytes()
+}
+
+pub fn varint_len(v: u64) -> u64 {
+    loop (x: u64 = v, n: u64 = 1) {
+        if x < 128 { break n } else { continue(x >> 7, n + 1) }
+    }
+}
+
+/// Decode one varint from `data` starting at `pos`.
+/// Returns (value, next_pos).
+pub fn decode_varint(data: [u8], pos: u64) -> Result<(u64, u64), str> {
+    loop (i: u64 = 0, acc: u64 = 0) {
+        if pos + i >= data.len() {
+            break .Err("truncated varint at offset ${pos}")
+        } else if i == 10 {
+            break .Err("varint longer than 10 bytes at offset ${pos}")
+        } else {
+            let b = data[pos + i].to_u64()
+            if i == 9 && (b & 127) > 1 {
+                break .Err("varint overflows 64 bits at offset ${pos}")
+            } else if b < 128 {
+                break .Ok((acc | (b << (i * 7)), pos + i + 1))
+            } else {
+                continue(i + 1, acc | ((b & 127) << (i * 7)))
+            }
+        }
+    }
+}
+
+// ---------- zigzag (sint32 / sint64) ----------
+
+pub fn zigzag_encode64(n: i64) -> u64 {
+    let bits = n.to_u64()
+    (bits << 1) ^ (0u64).wrapping_sub(bits >> 63)
+}
+
+pub fn zigzag_decode64(v: u64) -> i64 {
+    ((v >> 1) ^ (0u64).wrapping_sub(v & 1)).to_i64()
+}
+
+pub fn zigzag_encode32(n: i64) -> u64 {
+    let low = n.to_u64() & 4294967295
+    ((low << 1) ^ (0u64).wrapping_sub(low >> 31)) & 4294967295
+}
+
+pub fn zigzag_decode32(v: u64) -> i64 {
+    let low = v & 4294967295
+    let decoded = ((low >> 1) ^ (0u64).wrapping_sub(low & 1)) & 4294967295
+    as_int32(decoded)
+}
+
+/// Interpret the low 32 bits of a decoded varint as a signed int32,
+/// sign-extended to i64.
+pub fn as_int32(v: u64) -> i64 {
+    let low = v & 4294967295
+    if low >= 2147483648 { low.to_i64() - 4294967296 } else { low.to_i64() }
+}
+
+pub fn as_int64(v: u64) -> i64 { v.to_i64() }
+
+pub fn as_uint32(v: u64) -> u64 { v & 4294967295 }
+
+pub fn as_bool(v: u64) -> bool { v != 0 }
+
+// ---------- tag ----------
+
+pub fn tag_value(field: u64, wire: u64) -> u64 { (field << 3) | wire }
+
+pub fn encode_tag(field: u64, wire: u64) -> Vec<u8> {
+    encode_varint(tag_value(field, wire))
+}
+
+pub fn encode_tag_checked(field: u64, wire: u64) -> Result<Vec<u8>, str> {
+    if !valid_field_number(field) {
+        .Err("invalid field number ${field}")
+    } else if !valid_wire_type(wire) {
+        .Err("unsupported wire type ${wire}")
+    } else {
+        .Ok(encode_tag(field, wire))
+    }
+}
+
+// ---------- Writer ----------
+
+pub struct Writer {
+    buf: Vec<u8>
+}
+
+pub fn Writer.new() -> Writer { Writer { buf: Vec.new<u8>() } }
+
+pub fn Writer.with_capacity(cap: u64) -> Writer {
+    Writer { buf: Vec.with_capacity<u8>(cap) }
+}
+
+pub fn Writer.len(w: Writer) -> u64 { w.buf.len() }
+
+pub fn Writer.is_empty(w: Writer) -> bool { w.buf.is_empty() }
+
+pub fn Writer.bytes(w: Writer) -> Vec<u8> { w.buf.clone() }
+
+pub fn Writer.clear(mut w: Writer) { w.buf.clear() }
+
+pub fn Writer.raw(mut w: Writer, data: [u8]) {
+    for b in data { w.buf.push(b) }
+}
+
+pub fn Writer.varint(mut w: Writer, v: u64) {
+    loop (x: u64 = v) {
+        if x < 128 {
+            w.buf.push(x.to_u8())
+            break
+        } else {
+            w.buf.push(((x & 127) | 128).to_u8())
+            continue(x >> 7)
+        }
+    }
+}
+
+pub fn Writer.tag(mut w: Writer, field: u64, wire: u64) {
+    w.varint(tag_value(field, wire))
+}
+
+pub fn Writer.fixed32_bits(mut w: Writer, v: u64) {
+    for i in 0..4u64 {
+        w.buf.push(((v >> (i * 8)) & 255).to_u8())
+    }
+}
+
+pub fn Writer.fixed64_bits(mut w: Writer, v: u64) {
+    for i in 0..8u64 {
+        w.buf.push(((v >> (i * 8)) & 255).to_u8())
+    }
+}
+
+// Scalar fields. The caller picks field numbers; use valid_field_number
+// (or encode_tag_checked) when the number comes from untrusted input.
+
+pub fn Writer.field_uint64(mut w: Writer, field: u64, v: u64) {
+    w.tag(field, WIRE_VARINT)
+    w.varint(v)
+}
+
+pub fn Writer.field_uint32(mut w: Writer, field: u64, v: u64) {
+    w.field_uint64(field, v & 4294967295)
+}
+
+/// int64: negative values encode as the 10-byte two's-complement varint.
+pub fn Writer.field_int64(mut w: Writer, field: u64, v: i64) {
+    w.tag(field, WIRE_VARINT)
+    w.varint(v.to_u64())
+}
+
+/// int32: negative values are sign-extended to 64 bits first, so they also
+/// encode as 10 bytes, per the protobuf encoding guide.
+pub fn Writer.field_int32(mut w: Writer, field: u64, v: i64) {
+    w.field_int64(field, as_int32(v.to_u64()))
+}
+
+pub fn Writer.field_sint64(mut w: Writer, field: u64, v: i64) {
+    w.tag(field, WIRE_VARINT)
+    w.varint(zigzag_encode64(v))
+}
+
+pub fn Writer.field_sint32(mut w: Writer, field: u64, v: i64) {
+    w.tag(field, WIRE_VARINT)
+    w.varint(zigzag_encode32(v))
+}
+
+pub fn Writer.field_bool(mut w: Writer, field: u64, v: bool) {
+    w.field_uint64(field, if v { 1 } else { 0 })
+}
+
+pub fn Writer.field_enum(mut w: Writer, field: u64, v: i64) {
+    w.field_int32(field, v)
+}
+
+pub fn Writer.field_fixed32(mut w: Writer, field: u64, v: u64) {
+    w.tag(field, WIRE_FIXED32)
+    w.fixed32_bits(v)
+}
+
+pub fn Writer.field_sfixed32(mut w: Writer, field: u64, v: i64) {
+    w.field_fixed32(field, v.to_u64())
+}
+
+pub fn Writer.field_fixed64(mut w: Writer, field: u64, v: u64) {
+    w.tag(field, WIRE_FIXED64)
+    w.fixed64_bits(v)
+}
+
+pub fn Writer.field_sfixed64(mut w: Writer, field: u64, v: i64) {
+    w.field_fixed64(field, v.to_u64())
+}
+
+pub fn Writer.field_float(mut w: Writer, field: u64, v: f32) {
+    w.field_fixed32(field, std.f32.to_bits(v).to_u64())
+}
+
+pub fn Writer.field_double(mut w: Writer, field: u64, v: f64) {
+    w.field_fixed64(field, std.f64.to_bits(v))
+}
+
+pub fn Writer.field_bytes(mut w: Writer, field: u64, data: [u8]) {
+    w.tag(field, WIRE_LEN)
+    w.varint(data.len())
+    w.raw(data)
+}
+
+pub fn Writer.field_string(mut w: Writer, field: u64, s: str) {
+    w.tag(field, WIRE_LEN)
+    w.varint(s.len())
+    for i in 0..s.len() { w.buf.push(s.byte(i)) }
+}
+
+/// Embedded message: `payload` is an already-encoded message body.
+pub fn Writer.field_message(mut w: Writer, field: u64, payload: [u8]) {
+    w.field_bytes(field, payload)
+}
+
+// Packed repeated fields: one length-delimited field holding every element.
+
+pub fn Writer.field_packed_varint(mut w: Writer, field: u64, values: Vec<u64>) {
+    let inner = Writer.new()
+    for v in values { inner.varint(v) }
+    w.field_bytes(field, inner.bytes())
+}
+
+pub fn Writer.field_packed_int64(mut w: Writer, field: u64, values: Vec<i64>) {
+    let inner = Writer.new()
+    for v in values { inner.varint(v.to_u64()) }
+    w.field_bytes(field, inner.bytes())
+}
+
+pub fn Writer.field_packed_sint64(mut w: Writer, field: u64, values: Vec<i64>) {
+    let inner = Writer.new()
+    for v in values { inner.varint(zigzag_encode64(v)) }
+    w.field_bytes(field, inner.bytes())
+}
+
+pub fn Writer.field_packed_fixed32(mut w: Writer, field: u64, values: Vec<u64>) {
+    let inner = Writer.new()
+    for v in values { inner.fixed32_bits(v) }
+    w.field_bytes(field, inner.bytes())
+}
+
+pub fn Writer.field_packed_fixed64(mut w: Writer, field: u64, values: Vec<u64>) {
+    let inner = Writer.new()
+    for v in values { inner.fixed64_bits(v) }
+    w.field_bytes(field, inner.bytes())
+}
+
+pub fn Writer.field_packed_float(mut w: Writer, field: u64, values: Vec<f32>) {
+    let inner = Writer.new()
+    for v in values { inner.fixed32_bits(std.f32.to_bits(v).to_u64()) }
+    w.field_bytes(field, inner.bytes())
+}
+
+pub fn Writer.field_packed_double(mut w: Writer, field: u64, values: Vec<f64>) {
+    let inner = Writer.new()
+    for v in values { inner.fixed64_bits(std.f64.to_bits(v)) }
+    w.field_bytes(field, inner.bytes())
+}
+
+// ---------- Reader ----------
+
+pub struct Reader {
+    data: Vec<u8>
+    pos: u64
+}
+
+pub fn Reader.new(data: Vec<u8>) -> Reader {
+    Reader { data: data.clone(), pos: 0 }
+}
+
+pub fn Reader.of(data: [u8]) -> Reader {
+    Reader { data: data.to_vec(), pos: 0 }
+}
+
+pub fn Reader.eof(r: Reader) -> bool { r.pos >= r.data.len() }
+
+pub fn Reader.remaining(r: Reader) -> u64 {
+    if r.pos >= r.data.len() { 0 } else { r.data.len() - r.pos }
+}
+
+pub fn Reader.position(r: Reader) -> u64 { r.pos }
+
+pub fn Reader.varint(mut r: Reader) -> Result<u64, str> {
+    match decode_varint(r.data, r.pos) {
+        .Ok(pair) => {
+            r.pos = pair.1
+            .Ok(pair.0)
+        },
+        .Err(m) => .Err(m.clone()),
+    }
+}
+
+/// Read a field tag. Returns (field_number, wire_type).
+pub fn Reader.tag(mut r: Reader) -> Result<(u64, u64), str> {
+    match r.varint() {
+        .Err(m) => .Err(m.clone()),
+        .Ok(v) => {
+            let field = v >> 3
+            let wire = v & 7
+            if field == 0 {
+                .Err("field number 0 is invalid")
+            } else if field > MAX_FIELD_NUMBER {
+                .Err("field number ${field} exceeds the maximum ${MAX_FIELD_NUMBER}")
+            } else if wire == WIRE_SGROUP || wire == WIRE_EGROUP {
+                .Err("proto2 groups (wire type ${wire}) are not supported")
+            } else if !valid_wire_type(wire) {
+                .Err("unknown wire type ${wire}")
+            } else {
+                .Ok((field, wire))
+            }
+        },
+    }
+}
+
+pub fn Reader.fixed32_bits(mut r: Reader) -> Result<u64, str> {
+    if r.remaining() < 4 {
+        .Err("truncated fixed32 at offset ${r.pos}")
+    } else {
+        let v = r.data[r.pos].to_u64()
+            | (r.data[r.pos + 1].to_u64() << 8)
+            | (r.data[r.pos + 2].to_u64() << 16)
+            | (r.data[r.pos + 3].to_u64() << 24)
+        r.pos += 4
+        .Ok(v)
+    }
+}
+
+pub fn Reader.fixed64_bits(mut r: Reader) -> Result<u64, str> {
+    if r.remaining() < 8 {
+        .Err("truncated fixed64 at offset ${r.pos}")
+    } else {
+        let v = loop (i: u64 = 0, acc: u64 = 0) {
+            if i >= 8 {
+                break acc
+            } else {
+                continue(i + 1, acc | (r.data[r.pos + i].to_u64() << (i * 8)))
+            }
+        }
+        r.pos += 8
+        .Ok(v)
+    }
+}
+
+pub fn Reader.float(mut r: Reader) -> Result<f32, str> {
+    match r.fixed32_bits() {
+        .Ok(bits) => .Ok(std.f32.from_bits(bits.to_u32())),
+        .Err(m) => .Err(m.clone()),
+    }
+}
+
+pub fn Reader.double(mut r: Reader) -> Result<f64, str> {
+    match r.fixed64_bits() {
+        .Ok(bits) => .Ok(std.f64.from_bits(bits)),
+        .Err(m) => .Err(m.clone()),
+    }
+}
+
+pub fn Reader.bytes(mut r: Reader) -> Result<Vec<u8>, str> {
+    match r.varint() {
+        .Err(m) => .Err(m.clone()),
+        .Ok(n) => {
+            if n > r.remaining() {
+                .Err("length-delimited field of ${n} bytes exceeds ${r.remaining()} remaining bytes")
+            } else {
+                let out = r.data.slice(r.pos, r.pos + n)
+                r.pos += n
+                .Ok(out)
+            }
+        },
+    }
+}
+
+pub fn Reader.string(mut r: Reader) -> Result<str, str> {
+    match r.bytes() {
+        .Err(m) => .Err(m.clone()),
+        .Ok(raw) => try { .Ok(std.text.from_utf8(raw)?) } catch { std.Malformed { .. } => .Err("string field is not valid UTF-8") },
+    }
+}
+
+/// Skip one field body of the given wire type (for unknown fields).
+pub fn Reader.skip(mut r: Reader, wire: u64) -> Result<(), str> {
+    if wire == WIRE_VARINT {
+        match r.varint() {
+            .Ok(_) => .Ok(()),
+            .Err(m) => .Err(m.clone()),
+        }
+    } else if wire == WIRE_FIXED64 {
+        match r.fixed64_bits() {
+            .Ok(_) => .Ok(()),
+            .Err(m) => .Err(m.clone()),
+        }
+    } else if wire == WIRE_FIXED32 {
+        match r.fixed32_bits() {
+            .Ok(_) => .Ok(()),
+            .Err(m) => .Err(m.clone()),
+        }
+    } else if wire == WIRE_LEN {
+        match r.bytes() {
+            .Ok(_) => .Ok(()),
+            .Err(m) => .Err(m.clone()),
+        }
+    } else {
+        .Err("cannot skip wire type ${wire}")
+    }
+}
+
+// Packed payload decoders: `payload` is the length-delimited body.
+
+pub fn decode_packed_varint(payload: [u8]) -> Result<Vec<u64>, str> {
+    let r = Reader.of(payload)
+    let out = Vec.new<u64>()
+    loop {
+        if r.eof() {
+            break .Ok(out.clone())
+        } else {
+            match r.varint() {
+                .Ok(v) => {
+                    out.push(v)
+                    continue
+                },
+                .Err(m) => break .Err(m.clone()),
+            }
+        }
+    }
+}
+
+pub fn decode_packed_fixed32(payload: [u8]) -> Result<Vec<u64>, str> {
+    if payload.len() % 4 != 0 {
+        .Err("packed fixed32 payload length ${payload.len()} is not a multiple of 4")
+    } else {
+        let r = Reader.of(payload)
+        let out = Vec.new<u64>()
+        loop {
+            if r.eof() {
+                break .Ok(out.clone())
+            } else {
+                match r.fixed32_bits() {
+                    .Ok(v) => {
+                        out.push(v)
+                        continue
+                    },
+                    .Err(m) => break .Err(m.clone()),
+                }
+            }
+        }
+    }
+}
+
+pub fn decode_packed_fixed64(payload: [u8]) -> Result<Vec<u64>, str> {
+    if payload.len() % 8 != 0 {
+        .Err("packed fixed64 payload length ${payload.len()} is not a multiple of 8")
+    } else {
+        let r = Reader.of(payload)
+        let out = Vec.new<u64>()
+        loop {
+            if r.eof() {
+                break .Ok(out.clone())
+            } else {
+                match r.fixed64_bits() {
+                    .Ok(v) => {
+                        out.push(v)
+                        continue
+                    },
+                    .Err(m) => break .Err(m.clone()),
+                }
+            }
+        }
+    }
+}
+
+pub fn decode_packed_float(payload: [u8]) -> Result<Vec<f32>, str> {
+    match decode_packed_fixed32(payload) {
+        .Err(m) => .Err(m.clone()),
+        .Ok(bits) => {
+            let out = Vec.new<f32>()
+            for b in bits { out.push(std.f32.from_bits(b.to_u32())) }
+            .Ok(out)
+        },
+    }
+}
+
+pub fn decode_packed_double(payload: [u8]) -> Result<Vec<f64>, str> {
+    match decode_packed_fixed64(payload) {
+        .Err(m) => .Err(m.clone()),
+        .Ok(bits) => {
+            let out = Vec.new<f64>()
+            for b in bits { out.push(std.f64.from_bits(b)) }
+            .Ok(out)
+        },
+    }
+}
+
+// ---------- generic field list (unknown-field preservation) ----------
+
+pub enum Field {
+    Varint(u64, u64)
+    Fixed64(u64, u64)
+    Len(u64, Vec<u8>)
+    Fixed32(u64, u64)
+}
+
+pub fn field_number(f: Field) -> u64 {
+    match f {
+        .Varint(n, _) => n,
+        .Fixed64(n, _) => n,
+        .Len(n, _) => n,
+        .Fixed32(n, _) => n,
+    }
+}
+
+pub fn field_wire_type(f: Field) -> u64 {
+    match f {
+        .Varint(_, _) => WIRE_VARINT,
+        .Fixed64(_, _) => WIRE_FIXED64,
+        .Len(_, _) => WIRE_LEN,
+        .Fixed32(_, _) => WIRE_FIXED32,
+    }
+}
+
+/// Decode a whole message body into generic fields. Re-encoding the result
+/// with encode_fields reproduces the canonical encoding, so unknown fields
+/// survive a decode/encode round trip.
+pub fn decode_fields(data: [u8]) -> Result<Vec<Field>, str> {
+    let r = Reader.of(data)
+    let out = Vec.new<Field>()
+    loop {
+        if r.eof() {
+            break .Ok(out.clone())
+        } else {
+            match r.tag() {
+                .Err(m) => break .Err(m.clone()),
+                .Ok(tag) => {
+                    let num = tag.0
+                    let wire = tag.1
+                    if wire == WIRE_VARINT {
+                        match r.varint() {
+                            .Ok(v) => {
+                                out.push(.Varint(num, v))
+                                continue
+                            },
+                            .Err(m) => break .Err(m.clone()),
+                        }
+                    } else if wire == WIRE_FIXED64 {
+                        match r.fixed64_bits() {
+                            .Ok(v) => {
+                                out.push(.Fixed64(num, v))
+                                continue
+                            },
+                            .Err(m) => break .Err(m.clone()),
+                        }
+                    } else if wire == WIRE_FIXED32 {
+                        match r.fixed32_bits() {
+                            .Ok(v) => {
+                                out.push(.Fixed32(num, v))
+                                continue
+                            },
+                            .Err(m) => break .Err(m.clone()),
+                        }
+                    } else {
+                        match r.bytes() {
+                            .Ok(v) => {
+                                out.push(.Len(num, v))
+                                continue
+                            },
+                            .Err(m) => break .Err(m.clone()),
+                        }
+                    }
+                },
+            }
+        }
+    }
+}
+
+pub fn encode_fields(fields: Vec<Field>) -> Vec<u8> {
+    let w = Writer.new()
+    for f in fields {
+        match f {
+            .Varint(n, v) => w.field_uint64(n, v),
+            .Fixed64(n, v) => w.field_fixed64(n, v),
+            .Len(n, v) => w.field_bytes(n, v),
+            .Fixed32(n, v) => w.field_fixed32(n, v),
+        }
+    }
+    w.bytes()
+}
+
+pub fn fields_for(fields: Vec<Field>, number: u64) -> Vec<Field> {
+    let out = Vec.new<Field>()
+    for f in fields {
+        if field_number(f) == number { out.push(f.clone()) }
+    }
+    out
+}
+
+pub fn first_varint(fields: Vec<Field>, number: u64) -> Option<u64> {
+    loop (i: u64 = 0) {
+        if i >= fields.len() {
+            break .None
+        } else {
+            match fields[i] {
+                .Varint(n, v) => if n == number { break .Some(v) } else { continue(i + 1) },
+                _ => continue(i + 1),
+            }
+        }
+    }
+}
+
+pub fn first_fixed32(fields: Vec<Field>, number: u64) -> Option<u64> {
+    loop (i: u64 = 0) {
+        if i >= fields.len() {
+            break .None
+        } else {
+            match fields[i] {
+                .Fixed32(n, v) => if n == number { break .Some(v) } else { continue(i + 1) },
+                _ => continue(i + 1),
+            }
+        }
+    }
+}
+
+pub fn first_fixed64(fields: Vec<Field>, number: u64) -> Option<u64> {
+    loop (i: u64 = 0) {
+        if i >= fields.len() {
+            break .None
+        } else {
+            match fields[i] {
+                .Fixed64(n, v) => if n == number { break .Some(v) } else { continue(i + 1) },
+                _ => continue(i + 1),
+            }
+        }
+    }
+}
+
+pub fn first_bytes(fields: Vec<Field>, number: u64) -> Option<Vec<u8>> {
+    loop (i: u64 = 0) {
+        if i >= fields.len() {
+            break .None
+        } else {
+            match fields[i] {
+                .Len(n, v) => if n == number { break .Some(v.clone()) } else { continue(i + 1) },
+                _ => continue(i + 1),
+            }
+        }
+    }
+}
+
+pub fn first_string(fields: Vec<Field>, number: u64) -> Result<Option<str>, str> {
+    match first_bytes(fields, number) {
+        .None => .Ok(.None),
+        .Some(raw) => try { .Ok(.Some(std.text.from_utf8(raw)?)) } catch { std.Malformed { .. } => .Err("string field ${number} is not valid UTF-8") },
+    }
+}
+
+// ---------- hex helpers (debugging and test vectors) ----------
+
+pub fn to_hex(data: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for b in data {
+        out.push(digits[b.to_u64() >> 4..(b.to_u64() >> 4) + 1])
+        out.push(digits[b.to_u64() & 15..(b.to_u64() & 15) + 1])
+    }
+    out
+}
+
+fn hex_value(b: u8) -> i64 {
+    if b >= 48 && b <= 57 { (b - 48).to_i64() }
+    else if b >= 97 && b <= 102 { (b - 87).to_i64() }
+    else if b >= 65 && b <= 70 { (b - 55).to_i64() }
+    else { -1 }
+}
+
+pub fn from_hex(s: str) -> Result<Vec<u8>, str> {
+    if s.len() % 2 != 0 {
+        .Err("hex string has odd length ${s.len()}")
+    } else {
+        let out = Vec.new<u8>()
+        loop (i: u64 = 0) {
+            if i >= s.len() {
+                break .Ok(out.clone())
+            } else {
+                let hi = hex_value(s.byte(i))
+                let lo = hex_value(s.byte(i + 1))
+                if hi < 0 || lo < 0 {
+                    break .Err("invalid hex digit at offset ${i}")
+                } else {
+                    out.push((hi * 16 + lo).to_u8())
+                    continue(i + 2)
+                }
+            }
+        }
+    }
+}

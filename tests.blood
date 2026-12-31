@@ -1,0 +1,884 @@
+namespace bloodstack_grpc
+
+// Known vectors come from the Protocol Buffers encoding guide and the
+// gRPC wire protocol specification, not from this implementation.
+
+fn hex_of(data: Vec<u8>) -> str { to_hex(data) }
+
+fn ok_hex(r: Result<Vec<u8>, str>) -> str {
+    match r { .Ok(v) => to_hex(v), .Err(m) => "ERR:${m}" }
+}
+
+fn err_text<T>(r: Result<T, str>) -> str {
+    match r { .Ok(_) => "OK", .Err(m) => m.clone() }
+}
+
+fn opt_u64(o: Option<u64>) -> u64 {
+    match o { .Some(v) => v, .None => 18446744073709551615 }
+}
+
+fn bytes_of(hex: str) -> Vec<u8> {
+    match from_hex(hex) { .Ok(v) => v.clone(), .Err(_) => Vec.new<u8>() }
+}
+
+// ---------- varint ----------
+
+test "varint known vectors" {
+    assert hex_of(encode_varint(0)) == "00"
+    assert hex_of(encode_varint(1)) == "01"
+    assert hex_of(encode_varint(127)) == "7f"
+    assert hex_of(encode_varint(128)) == "8001"
+    assert hex_of(encode_varint(300)) == "ac02"
+    assert hex_of(encode_varint(150)) == "9601"
+    assert varint_len(0) == 1
+    assert varint_len(300) == 2
+    assert varint_len(18446744073709551615) == 10
+}
+
+test "varint max u64 round trip" {
+    let encoded = encode_varint(18446744073709551615)
+    assert encoded.len() == 10
+    assert encoded[9] == 1
+    let r = Reader.new(encoded)
+    match r.varint() {
+        .Ok(v) => assert v == 18446744073709551615,
+        .Err(_) => assert false,
+    }
+    assert r.eof()
+}
+
+test "varint decode accepts padded form" {
+    let r = Reader.of(bytes_of("8000"))
+    match r.varint() {
+        .Ok(v) => assert v == 0,
+        .Err(_) => assert false,
+    }
+}
+
+test "varint decode rejects truncation and overflow" {
+    assert err_text(decode_varint(bytes_of("80"), 0)) != "OK"
+    assert err_text(decode_varint(bytes_of(""), 0)) != "OK"
+    // eleven bytes
+    assert err_text(decode_varint(bytes_of("8080808080808080808001"), 0)) != "OK"
+    // tenth byte carries more than one bit
+    assert err_text(decode_varint(bytes_of("ffffffffffffffffff02"), 0)) != "OK"
+}
+
+test "zigzag mapping" {
+    assert zigzag_encode32(0) == 0
+    assert zigzag_encode32(-1) == 1
+    assert zigzag_encode32(1) == 2
+    assert zigzag_encode32(-2) == 3
+    assert zigzag_encode32(2147483647) == 4294967294
+    assert zigzag_encode32(-2147483648) == 4294967295
+    assert zigzag_decode32(1) == -1
+    assert zigzag_decode32(4294967295) == -2147483648
+    assert zigzag_encode64(-1) == 1
+    assert zigzag_encode64(9223372036854775807) == 18446744073709551614
+    assert zigzag_decode64(18446744073709551615) == -9223372036854775808
+    assert zigzag_decode64(zigzag_encode64(-123456789)) == -123456789
+}
+
+// ---------- scalar fields ----------
+
+test "int32 field from encoding guide" {
+    // message Test1 { optional int32 a = 1; } with a = 150
+    let w = Writer.new()
+    w.field_int32(1, 150)
+    assert hex_of(w.bytes()) == "089601"
+}
+
+test "string field from encoding guide" {
+    // message Test2 { optional string b = 2; } with b = "testing"
+    let w = Writer.new()
+    w.field_string(2, "testing")
+    assert hex_of(w.bytes()) == "120774657374696e67"
+}
+
+test "embedded message from encoding guide" {
+    // message Test3 { optional Test1 c = 3; } with c = { a: 150 }
+    let inner = Writer.new()
+    inner.field_int32(1, 150)
+    let w = Writer.new()
+    w.field_message(3, inner.bytes())
+    assert hex_of(w.bytes()) == "1a03089601"
+}
+
+test "negative int32 and int64 are ten byte varints" {
+    let w = Writer.new()
+    w.field_int32(1, -1)
+    assert hex_of(w.bytes()) == "08ffffffffffffffffff01"
+    let w2 = Writer.new()
+    w2.field_int64(1, -2)
+    assert hex_of(w2.bytes()) == "08feffffffffffffffff01"
+    assert as_int32(18446744073709551615) == -1
+    assert as_int64(18446744073709551615) == -1
+    assert as_uint32(18446744073709551615) == 4294967295
+}
+
+test "sint bool enum fields" {
+    let w = Writer.new()
+    w.field_sint32(1, -1)
+    w.field_sint64(2, 1)
+    w.field_bool(3, true)
+    w.field_enum(4, 2)
+    assert hex_of(w.bytes()) == "0801100218012002"
+}
+
+test "fixed and float fields are little endian" {
+    let w = Writer.new()
+    w.field_fixed32(1, 1)
+    assert hex_of(w.bytes()) == "0d01000000"
+    let w2 = Writer.new()
+    w2.field_fixed64(1, 1)
+    assert hex_of(w2.bytes()) == "090100000000000000"
+    let w3 = Writer.new()
+    w3.field_float(1, 1.0f32)
+    assert hex_of(w3.bytes()) == "0d0000803f"
+    let w4 = Writer.new()
+    w4.field_double(1, 1.0f64)
+    assert hex_of(w4.bytes()) == "09000000000000f03f"
+    let w5 = Writer.new()
+    w5.field_sfixed32(1, -1)
+    assert hex_of(w5.bytes()) == "0dffffffff"
+}
+
+test "float special values keep their bits" {
+    let w = Writer.new()
+    w.field_double(1, -0.0f64)
+    w.field_float(2, std.f32.from_bits(2143289344))
+    match decode_fields(w.bytes()) {
+        .Err(_) => assert false,
+        .Ok(fields) => {
+            assert opt_u64(first_fixed64(fields, 1)) == 9223372036854775808
+            assert opt_u64(first_fixed32(fields, 2)) == 2143289344
+        },
+    }
+}
+
+test "packed repeated from encoding guide" {
+    // repeated int32 d = 4 [packed=true], values 3, 270, 86942
+    let values = Vec.new<u64>()
+    values.push(3)
+    values.push(270)
+    values.push(86942)
+    let w = Writer.new()
+    w.field_packed_varint(4, values)
+    assert hex_of(w.bytes()) == "2206038e029ea705"
+    match decode_fields(w.bytes()) {
+        .Err(_) => assert false,
+        .Ok(fields) => match first_bytes(fields, 4) {
+            .None => assert false,
+            .Some(payload) => match decode_packed_varint(payload) {
+                .Err(_) => assert false,
+                .Ok(decoded) => {
+                    assert decoded.len() == 3
+                    assert decoded[0] == 3 && decoded[1] == 270 && decoded[2] == 86942
+                },
+            },
+        },
+    }
+}
+
+test "packed fixed float double round trips" {
+    let w = Writer.new()
+    let fixed = Vec.new<u64>()
+    fixed.push(1)
+    fixed.push(4294967295)
+    w.field_packed_fixed32(1, fixed)
+    let floats = Vec.new<f32>()
+    floats.push(1.5f32)
+    floats.push(-2.5f32)
+    w.field_packed_float(2, floats)
+    let doubles = Vec.new<f64>()
+    doubles.push(3.25f64)
+    w.field_packed_double(3, doubles)
+    match decode_fields(w.bytes()) {
+        .Err(_) => assert false,
+        .Ok(fields) => {
+            match first_bytes(fields, 1) {
+                .Some(payload) => match decode_packed_fixed32(payload) {
+                    .Ok(v) => assert v[0] == 1 && v[1] == 4294967295,
+                    .Err(_) => assert false,
+                },
+                .None => assert false,
+            }
+            match first_bytes(fields, 2) {
+                .Some(payload) => match decode_packed_float(payload) {
+                    .Ok(v) => assert v[0] == 1.5f32 && v[1] == -2.5f32,
+                    .Err(_) => assert false,
+                },
+                .None => assert false,
+            }
+            match first_bytes(fields, 3) {
+                .Some(payload) => match decode_packed_double(payload) {
+                    .Ok(v) => assert v[0] == 3.25f64,
+                    .Err(_) => assert false,
+                },
+                .None => assert false,
+            }
+        },
+    }
+    assert err_text(decode_packed_fixed32(bytes_of("010203"))) != "OK"
+    assert err_text(decode_packed_fixed64(bytes_of("0102"))) != "OK"
+}
+
+// ---------- generic decode / unknown fields ----------
+
+test "decode fields and re-encode preserves unknown fields" {
+    let original = "089601120774657374696e670d0100000009000000000000f03f"
+    match decode_fields(bytes_of(original)) {
+        .Err(_) => assert false,
+        .Ok(fields) => {
+            assert fields.len() == 4
+            assert field_number(fields[0]) == 1
+            assert field_wire_type(fields[0]) == WIRE_VARINT
+            assert field_wire_type(fields[1]) == WIRE_LEN
+            assert opt_u64(first_varint(fields, 1)) == 150
+            match first_string(fields, 2) {
+                .Ok(.Some(s)) => assert s == "testing",
+                _ => assert false,
+            }
+            assert hex_of(encode_fields(fields)) == original
+        },
+    }
+}
+
+test "reader walks fields and skips unknown ones" {
+    let w = Writer.new()
+    w.field_string(1, "known")
+    w.field_uint64(99, 12345)
+    w.field_fixed32(100, 7)
+    w.field_string(2, "after")
+    let r = Reader.new(w.bytes())
+    let seen = Vec.new<str>()
+    loop {
+        if r.eof() {
+            break
+        } else {
+            match r.tag() {
+                .Err(_) => {
+                    assert false
+                    break
+                },
+                .Ok(tag) => {
+                    if tag.0 == 1 || tag.0 == 2 {
+                        match r.string() {
+                            .Ok(s) => seen.push(s),
+                            .Err(_) => assert false,
+                        }
+                    } else {
+                        match r.skip(tag.1) {
+                            .Ok(_) => {},
+                            .Err(_) => assert false,
+                        }
+                    }
+                    continue
+                },
+            }
+        }
+    }
+    assert seen.len() == 2 && seen[0] == "known" && seen[1] == "after"
+}
+
+test "decode rejects malformed messages" {
+    // field number 0
+    assert err_text(decode_fields(bytes_of("00"))) != "OK"
+    // unknown wire type 6
+    assert err_text(decode_fields(bytes_of("0e"))) != "OK"
+    // proto2 group start
+    assert err_text(decode_fields(bytes_of("0b"))) != "OK"
+    // length-delimited overrun: claims 7 bytes, carries 2
+    assert err_text(decode_fields(bytes_of("12076162"))) != "OK"
+    // truncated fixed32
+    assert err_text(decode_fields(bytes_of("0d0102"))) != "OK"
+    // truncated varint value
+    assert err_text(decode_fields(bytes_of("0896"))) != "OK"
+}
+
+test "string field must be utf8" {
+    match decode_fields(bytes_of("1201ff")) {
+        .Err(_) => assert false,
+        .Ok(fields) => assert err_text(first_string(fields, 2)) != "OK",
+    }
+    let r = Reader.of(bytes_of("01ff"))
+    assert err_text(r.string()) != "OK"
+}
+
+test "field number limits" {
+    assert valid_field_number(1)
+    assert valid_field_number(MAX_FIELD_NUMBER)
+    assert !valid_field_number(0)
+    assert !valid_field_number(MAX_FIELD_NUMBER + 1)
+    assert !valid_field_number(19000)
+    assert !valid_field_number(19999)
+    assert valid_field_number(18999)
+    assert valid_field_number(20000)
+    assert err_text(encode_tag_checked(0, WIRE_VARINT)) != "OK"
+    assert err_text(encode_tag_checked(1, 6)) != "OK"
+    match encode_tag_checked(MAX_FIELD_NUMBER, WIRE_VARINT) {
+        .Ok(tag) => {
+            let r = Reader.new(tag)
+            match r.tag() {
+                .Ok(pair) => assert pair.0 == MAX_FIELD_NUMBER && pair.1 == WIRE_VARINT,
+                .Err(_) => assert false,
+            }
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "hex helpers" {
+    assert to_hex(bytes_of("deadbeef")) == "deadbeef"
+    assert err_text(from_hex("abc")) != "OK"
+    assert err_text(from_hex("zz")) != "OK"
+    assert ok_hex(from_hex("00FF")) == "00ff"
+}
+
+// ---------- gRPC framing ----------
+
+test "grpc frame encoding" {
+    let payload = bytes_of("089601")
+    assert hex_of(encode_frame(payload, false)) == "0000000003089601"
+    assert hex_of(encode_frame(payload, true)) == "0100000003089601"
+    assert hex_of(encode_frame(bytes_of(""), false)) == "0000000000"
+    match decode_frame(bytes_of("0000000003089601")) {
+        .Ok(pair) => {
+            assert !pair.0.compressed
+            assert hex_of(pair.0.payload) == "089601"
+            assert pair.1 == 8
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "grpc multiple frames and trailing bytes" {
+    let stream = Vec.new<u8>()
+    for b in encode_frame(bytes_of("01"), false) { stream.push(b) }
+    for b in encode_frame(bytes_of("0203"), true) { stream.push(b) }
+    match decode_frames(stream) {
+        .Ok(frames) => {
+            assert frames.len() == 2
+            assert hex_of(frames[0].payload) == "01"
+            assert frames[1].compressed
+            assert hex_of(frames[1].payload) == "0203"
+        },
+        .Err(_) => assert false,
+    }
+    stream.push(0)
+    assert err_text(decode_frames(stream)) != "OK"
+}
+
+test "grpc frame rejects bad flag and oversize" {
+    assert err_text(decode_frame(bytes_of("0200000000"))) != "OK"
+    assert err_text(decode_frame(bytes_of("000000"))) != "OK"
+    assert err_text(decode_frame(bytes_of("00000000050896"))) != "OK"
+    // declared length 5 MiB against the 4 MiB default limit
+    assert err_text(decode_frame(bytes_of("0000500000"))) != "OK"
+    assert err_text(encode_frame_checked(bytes_of("0102030405"), false, 4)) != "OK"
+    match encode_frame_checked(bytes_of("0102"), false, 4) {
+        .Ok(frame) => assert frame.len() == 7,
+        .Err(_) => assert false,
+    }
+}
+
+test "incremental frame decoder handles split chunks" {
+    let d = FrameDecoder.new()
+    let whole = encode_frame(bytes_of("089601"), false)
+    d.push(whole.slice(0, 3))
+    match d.take_frame() {
+        .Ok(.None) => {},
+        _ => assert false,
+    }
+    assert d.buffered() == 3
+    d.push(whole.slice(3, whole.len()))
+    match d.take_frame() {
+        .Ok(.Some(frame)) => assert hex_of(frame.payload) == "089601",
+        _ => assert false,
+    }
+    assert d.buffered() == 0
+    // two frames arriving in one chunk
+    let both = Vec.new<u8>()
+    for b in encode_frame(bytes_of("aa"), false) { both.push(b) }
+    for b in encode_frame(bytes_of("bbcc"), false) { both.push(b) }
+    d.push(both)
+    match d.take_frame() {
+        .Ok(.Some(frame)) => assert hex_of(frame.payload) == "aa",
+        _ => assert false,
+    }
+    match d.take_frame() {
+        .Ok(.Some(frame)) => assert hex_of(frame.payload) == "bbcc",
+        _ => assert false,
+    }
+    match d.take_frame() {
+        .Ok(.None) => {},
+        _ => assert false,
+    }
+}
+
+// ---------- status, trailers, metadata ----------
+
+test "status codes numbers and names" {
+    assert status_number(.Ok) == 0
+    assert status_number(.Cancelled) == 1
+    assert status_number(.InvalidArgument) == 3
+    assert status_number(.DeadlineExceeded) == 4
+    assert status_number(.NotFound) == 5
+    assert status_number(.ResourceExhausted) == 8
+    assert status_number(.Unimplemented) == 12
+    assert status_number(.Internal) == 13
+    assert status_number(.Unavailable) == 14
+    assert status_number(.Unauthenticated) == 16
+    assert status_name(.FailedPrecondition) == "FAILED_PRECONDITION"
+    match status_from_number(16) {
+        .Some(code) => assert status_name(code) == "UNAUTHENTICATED",
+        .None => assert false,
+    }
+    match status_from_number(17) {
+        .Some(_) => assert false,
+        .None => {},
+    }
+    match status_from_name("DATA_LOSS") {
+        .Some(code) => assert status_number(code) == 15,
+        .None => assert false,
+    }
+    match status_from_name("NOPE") {
+        .Some(_) => assert false,
+        .None => {},
+    }
+}
+
+test "grpc message percent encoding" {
+    assert grpc_message_encode("plain text") == "plain text"
+    assert grpc_message_encode("100%") == "100%25"
+    assert grpc_message_encode("a\nb") == "a%0Ab"
+    match grpc_message_decode("a%20b%25%0A") {
+        .Ok(s) => assert s == "a b%\n",
+        .Err(_) => assert false,
+    }
+    match grpc_message_decode(grpc_message_encode("héllo")) {
+        .Ok(s) => assert s == "héllo",
+        .Err(_) => assert false,
+    }
+    assert err_text(grpc_message_decode("bad%2")) != "OK"
+    assert err_text(grpc_message_decode("bad%zz")) != "OK"
+}
+
+test "status trailers round trip" {
+    let trailers = status_trailers(GrpcStatus.new(.NotFound, "user 42 gone"))
+    assert trailers.len() == 2
+    assert trailers[0].0 == "grpc-status" && trailers[0].1 == "5"
+    match parse_status(trailers) {
+        .Ok(status) => {
+            assert status_number(status.code) == 5
+            assert status.message == "user 42 gone"
+            assert !status.is_ok()
+        },
+        .Err(_) => assert false,
+    }
+    let ok_trailers = status_trailers(GrpcStatus.ok())
+    assert ok_trailers.len() == 1
+    match parse_status(ok_trailers) {
+        .Ok(status) => assert status.is_ok(),
+        .Err(_) => assert false,
+    }
+    assert is_trailers_only(ok_trailers)
+    let plain = Vec.new<(str, str)>()
+    plain.push(("content-type", "application/grpc"))
+    assert !is_trailers_only(plain)
+    assert err_text(parse_status(plain)) != "OK"
+    let bogus = Vec.new<(str, str)>()
+    bogus.push(("grpc-status", "99"))
+    assert err_text(parse_status(bogus)) != "OK"
+}
+
+test "content type and method path" {
+    assert is_grpc_content_type("application/grpc")
+    assert is_grpc_content_type("application/grpc+proto")
+    assert is_grpc_content_type("Application/GRPC")
+    assert !is_grpc_content_type("application/json")
+    assert is_grpc_web_content_type("application/grpc-web+proto")
+    assert method_path("helloworld", "Greeter", "SayHello") == "/helloworld.Greeter/SayHello"
+    assert method_path("", "Greeter", "SayHello") == "/Greeter/SayHello"
+    match parse_method_path("/a.b.Greeter/SayHello") {
+        .Ok(parts) => {
+            assert parts.0 == "a.b" && parts.1 == "Greeter" && parts.2 == "SayHello"
+        },
+        .Err(_) => assert false,
+    }
+    match parse_method_path("/Greeter/SayHello") {
+        .Ok(parts) => assert parts.0 == "" && parts.1 == "Greeter",
+        .Err(_) => assert false,
+    }
+    assert err_text(parse_method_path("Greeter/SayHello")) != "OK"
+    assert err_text(parse_method_path("/onlyone")) != "OK"
+}
+
+test "grpc timeout header" {
+    assert encode_timeout_millis(100) == "100m"
+    assert encode_timeout_millis(1000) == "1S"
+    assert encode_timeout_millis(60000) == "1M"
+    assert encode_timeout_millis(3600000) == "1H"
+    assert encode_timeout_micros(250) == "250u"
+    assert encode_timeout_micros(0) == "0n"
+    match decode_timeout_micros("100m") {
+        .Ok(v) => assert v == 100000,
+        .Err(_) => assert false,
+    }
+    match decode_timeout_micros("1H") {
+        .Ok(v) => assert v == 3600000000,
+        .Err(_) => assert false,
+    }
+    match decode_timeout_micros("5S") {
+        .Ok(v) => assert v == 5000000,
+        .Err(_) => assert false,
+    }
+    match decode_timeout_micros(encode_timeout_millis(1500)) {
+        .Ok(v) => assert v == 1500000,
+        .Err(_) => assert false,
+    }
+    assert err_text(decode_timeout_micros("10x")) != "OK"
+    assert err_text(decode_timeout_micros("123456789S")) != "OK"
+    assert err_text(decode_timeout_micros("")) != "OK"
+}
+
+test "metadata keys and binary values" {
+    assert valid_metadata_key("x-request-id")
+    assert valid_metadata_key("trace_bin")
+    assert valid_metadata_key("a.b-c_d")
+    assert !valid_metadata_key("X-Request-Id")
+    assert !valid_metadata_key("bad key")
+    assert !valid_metadata_key("")
+    assert is_binary_metadata_key("auth-bin")
+    assert !is_binary_metadata_key("auth")
+    assert is_reserved_metadata_key("grpc-encoding")
+    assert base64_encode(bytes_of("68656c6c6f")) == "aGVsbG8="
+    match base64_decode("aGVsbG8=") {
+        .Ok(v) => assert hex_of(v) == "68656c6c6f",
+        .Err(_) => assert false,
+    }
+    match base64_decode("aGVsbG8") {
+        .Ok(v) => assert hex_of(v) == "68656c6c6f",
+        .Err(_) => assert false,
+    }
+    assert err_text(base64_decode("a!b=")) != "OK"
+    match encode_metadata("auth-bin", bytes_of("00ff")) {
+        .Ok(pair) => {
+            assert pair.0 == "auth-bin" && pair.1 == "AP8="
+            match decode_metadata_value(pair.0, pair.1) {
+                .Ok(v) => assert hex_of(v) == "00ff",
+                .Err(_) => assert false,
+            }
+        },
+        .Err(_) => assert false,
+    }
+    assert err_text(encode_metadata("Bad Key", bytes_of("00"))) != "OK"
+}
+
+test "timestamp and duration shapes" {
+    assert hex_of(encode_timestamp(1, 2)) == "08011002"
+    assert hex_of(encode_timestamp(0, 0)) == ""
+    match decode_timestamp(bytes_of("08011002")) {
+        .Ok(pair) => assert pair.0 == 1 && pair.1 == 2,
+        .Err(_) => assert false,
+    }
+    assert err_text(decode_timestamp(encode_timestamp(1, 1000000000))) != "OK"
+    match decode_duration(encode_duration(-3, -500)) {
+        .Ok(pair) => assert pair.0 == -3 && pair.1 == -500,
+        .Err(_) => assert false,
+    }
+    assert err_text(decode_duration(encode_duration(3, -500))) != "OK"
+}
+
+// ---------- .proto parser ----------
+
+fn sample_proto() -> str {
+    r#"
+syntax = "proto3";
+
+package shop.v1;
+
+import "google/protobuf/timestamp.proto";
+import public "shop/common.proto";
+
+option go_package = "example.com/shop/v1";
+option (my.file_option) = { enabled: true retries: 3 };
+
+// A customer order.
+message Order {
+  string id = 1;
+  int64 total_cents = 2 [json_name = "totalCents"];
+  repeated string tags = 3;
+  repeated int32 scores = 4 [packed = false];
+  map<string, int32> quantities = 5;
+  Status status = 6;
+  google.protobuf.Timestamp created_at = 7;
+  optional string note = 8;
+  bytes receipt = 9 [deprecated = true];
+
+  oneof payment {
+    string card_token = 10;
+    string bank_account = 11;
+  }
+
+  message Line {
+    string sku = 1;
+    int32 count = 2;
+  }
+  repeated Line lines = 12;
+
+  enum Channel {
+    CHANNEL_UNSPECIFIED = 0;
+    CHANNEL_WEB = 1;
+  }
+  Channel channel = 13;
+
+  reserved 20 to 22, 30;
+  reserved "legacy_code";
+}
+
+enum Status {
+  option allow_alias = true;
+  STATUS_UNSPECIFIED = 0;
+  STATUS_PAID = 1;
+  STATUS_SETTLED = 1;
+  STATUS_REFUNDED = -1;
+}
+
+message GetOrderRequest {
+  string id = 1;
+}
+
+service Orders {
+  rpc GetOrder(GetOrderRequest) returns (Order);
+  rpc WatchOrders(GetOrderRequest) returns (stream Order) {
+    option deprecated = true;
+  }
+  rpc UploadReceipts(stream Order) returns (Order);
+  rpc Chat(stream Order) returns (stream Order);
+}
+"#
+}
+
+test "proto parser reads a full schema" {
+    match parse_proto(sample_proto()) {
+        .Err(m) => assert m == "parsed",
+        .Ok(file) => {
+            assert file.syntax == "proto3"
+            assert file.package == "shop.v1"
+            assert file.imports.len() == 2
+            assert file.imports[0] == "google/protobuf/timestamp.proto"
+            assert file.messages.len() == 2
+            assert file.enums.len() == 1
+            assert file.services.len() == 1
+            match message_named(file, "Order") {
+                .None => assert false,
+                .Some(order) => {
+                    assert order.fields.len() == 13
+                    assert order.messages.len() == 1
+                    assert order.enums.len() == 1
+                    assert order.reserved_ranges.len() == 2
+                    assert order.reserved_names[0] == "legacy_code"
+                    match field_by_name(order, "quantities") {
+                        .Some(f) => {
+                            assert f.type_name == "map"
+                            assert f.map_key == "string" && f.map_value == "int32"
+                            assert f.label == "repeated"
+                        },
+                        .None => assert false,
+                    }
+                    match field_by_number(order, 10) {
+                        .Some(f) => assert f.oneof == "payment",
+                        .None => assert false,
+                    }
+                    match field_by_name(order, "note") {
+                        .Some(f) => assert f.label == "optional",
+                        .None => assert false,
+                    }
+                    match field_by_name(order, "receipt") {
+                        .Some(f) => assert f.deprecated,
+                        .None => assert false,
+                    }
+                    match field_by_name(order, "created_at") {
+                        .Some(f) => assert f.type_name == "google.protobuf.Timestamp",
+                        .None => assert false,
+                    }
+                },
+            }
+            match enum_named(file, "Status") {
+                .None => assert false,
+                .Some(status) => {
+                    assert status.values.len() == 4
+                    assert status.values[3].number == -1
+                },
+            }
+            assert validate_proto(file).len() == 0
+        },
+    }
+}
+
+test "proto dispatch table and method kinds" {
+    match parse_proto(sample_proto()) {
+        .Err(_) => assert false,
+        .Ok(file) => {
+            let table = dispatch_table(file)
+            assert table.len() == 4
+            assert table[0].0 == "/shop.v1.Orders/GetOrder"
+            assert table[0].1 == "GetOrderRequest" && table[0].2 == "Order"
+            assert table[0].3 == "unary"
+            assert table[1].3 == "server_streaming"
+            assert table[2].3 == "client_streaming"
+            assert table[3].3 == "bidi_streaming"
+        },
+    }
+}
+
+test "proto packed defaults and json names" {
+    match parse_proto(sample_proto()) {
+        .Err(_) => assert false,
+        .Ok(file) => match message_named(file, "Order") {
+            .None => assert false,
+            .Some(order) => {
+                match field_by_name(order, "scores") {
+                    .Some(f) => assert !effective_packed(f, file.syntax),
+                    .None => assert false,
+                }
+                match field_by_name(order, "total_cents") {
+                    .Some(f) => assert field_json_name(f) == "totalCents",
+                    .None => assert false,
+                }
+            },
+        },
+    }
+    assert json_name_for("foo_bar_baz") == "fooBarBaz"
+    assert json_name_for("already") == "already"
+    assert is_scalar_type("sint64")
+    assert !is_scalar_type("Order")
+    match scalar_wire_type("double") {
+        .Some(w) => assert w == WIRE_FIXED64,
+        .None => assert false,
+    }
+    match scalar_wire_type("Order") {
+        .Some(_) => assert false,
+        .None => {},
+    }
+}
+
+test "proto2 defaults and field options" {
+    let source = "syntax = \"proto2\";\nmessage M {\n  required int32 a = 1 [default = 42];\n  repeated int32 b = 2 [packed = true];\n  optional string c = 3 [default = \"hi\" \" there\"];\n}\n"
+    match parse_proto(source) {
+        .Err(_) => assert false,
+        .Ok(file) => match message_named(file, "M") {
+            .None => assert false,
+            .Some(m) => {
+                match field_by_name(m, "a") {
+                    .Some(f) => {
+                        assert f.label == "required"
+                        assert f.default_value == "42"
+                    },
+                    .None => assert false,
+                }
+                match field_by_name(m, "b") {
+                    .Some(f) => assert effective_packed(f, file.syntax),
+                    .None => assert false,
+                }
+                match field_by_name(m, "c") {
+                    .Some(f) => assert f.default_value == "hi there",
+                    .None => assert false,
+                }
+            },
+        },
+    }
+}
+
+test "proto parser reports errors with positions" {
+    assert err_text(parse_proto("message Broken { string a = ; }")) != "OK"
+    assert err_text(parse_proto("message Broken { string a = 1;")) != "OK"
+    assert err_text(parse_proto("syntax = \"proto3\" message M {}")) != "OK"
+    assert err_text(parse_proto("service S { rpc M(A) B; }")) != "OK"
+    assert err_text(parse_proto("message M { string a = -1; }")) != "OK"
+    assert err_text(parse_proto("message M { oneof x { repeated string a = 1; } }")) != "OK"
+    match parse_proto("message Broken { string a = ; }") {
+        .Err(m) => assert m.contains("1:"),
+        .Ok(_) => assert false,
+    }
+}
+
+test "proto validation catches schema problems" {
+    let dup = "syntax = \"proto3\";\nmessage M { string a = 1; int32 b = 1; }\n"
+    match parse_proto(dup) {
+        .Ok(file) => assert validate_proto(file).len() == 1,
+        .Err(_) => assert false,
+    }
+    let reserved = "syntax = \"proto3\";\nmessage M { reserved 2; string a = 2; }\n"
+    match parse_proto(reserved) {
+        .Ok(file) => assert validate_proto(file).len() == 1,
+        .Err(_) => assert false,
+    }
+    let bad_enum = "syntax = \"proto3\";\nenum E { A = 1; }\n"
+    match parse_proto(bad_enum) {
+        .Ok(file) => assert validate_proto(file).len() == 1,
+        .Err(_) => assert false,
+    }
+    let bad_map = "syntax = \"proto3\";\nmessage M { map<float, string> a = 1; }\n"
+    match parse_proto(bad_map) {
+        .Ok(file) => assert validate_proto(file).len() == 1,
+        .Err(_) => assert false,
+    }
+    let bad_number = "syntax = \"proto3\";\nmessage M { string a = 19000; }\n"
+    match parse_proto(bad_number) {
+        .Ok(file) => assert validate_proto(file).len() == 1,
+        .Err(_) => assert false,
+    }
+}
+
+test "end to end message through a grpc frame" {
+    // Order { id: "o-1", total_cents: 150 } inside one unary frame,
+    // answered by OK trailers.
+    let w = Writer.new()
+    w.field_string(1, "o-1")
+    w.field_int64(2, 150)
+    let frame = encode_frame(w.bytes(), false)
+    match decode_frames(frame) {
+        .Err(_) => assert false,
+        .Ok(frames) => {
+            assert frames.len() == 1
+            match decode_fields(frames[0].payload) {
+                .Err(_) => assert false,
+                .Ok(fields) => {
+                    match first_string(fields, 1) {
+                        .Ok(.Some(id)) => assert id == "o-1",
+                        _ => assert false,
+                    }
+                    assert opt_u64(first_varint(fields, 2)) == 150
+                },
+            }
+        },
+    }
+    match parse_status(status_trailers(GrpcStatus.ok())) {
+        .Ok(status) => assert status.is_ok(),
+        .Err(_) => assert false,
+    }
+}
+
+test "zigzag and sint at runtime values" {
+    let inputs = Vec.new<i64>()
+    inputs.push(-5)
+    inputs.push(123456789)
+    inputs.push(-9223372036854775808)
+    for n in inputs {
+        assert zigzag_decode64(zigzag_encode64(n)) == n
+    }
+    let w = Writer.new()
+    w.field_sint64(1, inputs[0])
+    w.field_sint32(2, inputs[0])
+    // sint64 -5 zigzags to 9; sint32 -5 also zigzags to 9
+    assert hex_of(w.bytes()) == "08091009"
+    match decode_fields(w.bytes()) {
+        .Ok(fields) => {
+            assert zigzag_decode64(opt_u64(first_varint(fields, 1))) == -5
+            assert zigzag_decode32(opt_u64(first_varint(fields, 2))) == -5
+        },
+        .Err(_) => assert false,
+    }
+}

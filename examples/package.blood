@@ -1,0 +1,10 @@
+/// Runnable example for bloodstack_grpc; not part of the library.
+Package {
+    name: "bloodstack_grpc_example"
+    version: "0.1.0"
+    entry: "bloodstack_grpc.main"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "bloodstack_grpc", source: .Path { path: ".." }, caps: [] }
+    ]
+}

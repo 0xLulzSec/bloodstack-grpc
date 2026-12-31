@@ -1,0 +1,1516 @@
+namespace bloodstack_grpc
+
+// A .proto schema parser: the subset real schemas use day to day.
+// Covered: syntax, package, imports (public/weak), file/message/enum/
+// service/method/field options, messages with nested messages and enums,
+// scalar/message/enum fields, labels, map fields, oneof, reserved ranges
+// and names, enums with negative values, and services whose rpc methods
+// may stream in either direction. Comments (// and /* */) and adjacent
+// string concatenation are handled.
+// Outside the subset, by design: custom option interpretation (option
+// values are kept as raw text), extend blocks (skipped), groups, and
+// descriptor generation. Imports are recorded, never fetched: resolving
+// types across files is the caller's step. Errors carry line and column.
+
+pub struct ProtoField {
+    name: str
+    type_name: str
+    number: u64
+    label: str
+    oneof: str
+    map_key: str
+    map_value: str
+    packed: bool
+    packed_set: bool
+    json_name: str
+    default_value: str
+    deprecated: bool
+}
+
+pub struct ProtoEnumValue {
+    name: str
+    number: i64
+}
+
+pub struct ProtoEnum {
+    name: str
+    values: Vec<ProtoEnumValue>
+    options: Vec<(str, str)>
+    reserved_ranges: Vec<(i64, i64)>
+    reserved_names: Vec<str>
+}
+
+pub struct ProtoMessage {
+    name: str
+    fields: Vec<ProtoField>
+    messages: Vec<ProtoMessage>
+    enums: Vec<ProtoEnum>
+    options: Vec<(str, str)>
+    reserved_ranges: Vec<(u64, u64)>
+    reserved_names: Vec<str>
+}
+
+pub struct ProtoMethod {
+    name: str
+    request: str
+    response: str
+    client_streaming: bool
+    server_streaming: bool
+    options: Vec<(str, str)>
+}
+
+pub struct ProtoService {
+    name: str
+    methods: Vec<ProtoMethod>
+    options: Vec<(str, str)>
+}
+
+pub struct ProtoFile {
+    syntax: str
+    package: str
+    imports: Vec<str>
+    options: Vec<(str, str)>
+    messages: Vec<ProtoMessage>
+    enums: Vec<ProtoEnum>
+    services: Vec<ProtoService>
+}
+
+// ---------- tokenizer ----------
+
+struct Token {
+    kind: str
+    text: str
+    line: u64
+    col: u64
+}
+
+fn is_ident_start(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+fn is_ident_char(b: u8) -> bool {
+    is_ident_start(b) || (b >= 48 && b <= 57)
+}
+
+fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+
+fn push_byte_str(mut out: str, b: u8) {
+    let one = Vec.new<u8>()
+    one.push(b)
+    out.push(try { std.text.from_utf8(one)? } catch { std.Malformed { .. } => "" })
+}
+
+fn tokenize(source: str) -> Result<Vec<Token>, str> {
+    let toks = Vec.new<Token>()
+    let n = source.len()
+    loop (i: u64 = 0, line: u64 = 1, col: u64 = 1) {
+        if i >= n {
+            toks.push(Token { kind: "eof", text: "", line: line, col: col })
+            break .Ok(toks.clone())
+        } else {
+            let b = source.byte(i)
+            if b == 10 {
+                continue(i + 1, line + 1, 1)
+            } else if b == 32 || b == 9 || b == 13 {
+                continue(i + 1, line, col + 1)
+            } else if b == 47 && i + 1 < n && source.byte(i + 1) == 47 {
+                // line comment
+                let end = loop (j: u64 = i) {
+                    if j >= n || source.byte(j) == 10 { break j } else { continue(j + 1) }
+                }
+                continue(end, line, col + (end - i))
+            } else if b == 47 && i + 1 < n && source.byte(i + 1) == 42 {
+                // block comment
+                let scanned = loop (j: u64 = i + 2, ln: u64 = line, cl: u64 = col + 2) {
+                    if j + 1 >= n {
+                        break (n, ln, cl)
+                    } else if source.byte(j) == 42 && source.byte(j + 1) == 47 {
+                        break (j + 2, ln, cl + 2)
+                    } else if source.byte(j) == 10 {
+                        continue(j + 1, ln + 1, 1)
+                    } else {
+                        continue(j + 1, ln, cl + 1)
+                    }
+                }
+                if scanned.0 >= n && !(n >= 2 && source.byte(n - 2) == 42 && source.byte(n - 1) == 47) {
+                    break .Err("unterminated block comment at ${line}:${col}")
+                } else {
+                    continue(scanned.0, scanned.1, scanned.2)
+                }
+            } else if is_ident_start(b) {
+                let end = loop (j: u64 = i) {
+                    if j < n && is_ident_char(source.byte(j)) { continue(j + 1) } else { break j }
+                }
+                toks.push(Token {
+                    kind: "ident",
+                    text: source[i..end].clone(),
+                    line: line,
+                    col: col,
+                })
+                continue(end, line, col + (end - i))
+            } else if is_digit(b) {
+                let end = loop (j: u64 = i) {
+                    if j < n {
+                        let c = source.byte(j)
+                        if is_ident_char(c) || c == 46 {
+                            continue(j + 1)
+                        } else if (c == 43 || c == 45) && j > i
+                            && (source.byte(j - 1) == 101 || source.byte(j - 1) == 69) {
+                            continue(j + 1)
+                        } else {
+                            break j
+                        }
+                    } else {
+                        break j
+                    }
+                }
+                toks.push(Token {
+                    kind: "number",
+                    text: source[i..end].clone(),
+                    line: line,
+                    col: col,
+                })
+                continue(end, line, col + (end - i))
+            } else if b == 34 || b == 39 {
+                match scan_string(source, i) {
+                    .Err(m) => break .Err(m.clone()),
+                    .Ok(pair) => {
+                        toks.push(Token {
+                            kind: "string",
+                            text: pair.0.clone(),
+                            line: line,
+                            col: col,
+                        })
+                        continue(pair.1, line, col + (pair.1 - i))
+                    },
+                }
+            } else if b == 123 || b == 125 || b == 40 || b == 41 || b == 61
+                || b == 59 || b == 60 || b == 62 || b == 91 || b == 93
+                || b == 44 || b == 46 || b == 45 || b == 58 {
+                toks.push(Token {
+                    kind: "symbol",
+                    text: source[i..i + 1].clone(),
+                    line: line,
+                    col: col,
+                })
+                continue(i + 1, line, col + 1)
+            } else {
+                break .Err("unexpected character at ${line}:${col}")
+            }
+        }
+    }
+}
+
+/// Scan a quoted string starting at `start`; returns (decoded, next_index).
+fn scan_string(source: str, start: u64) -> Result<(str, u64), str> {
+    let quote = source.byte(start)
+    let n = source.len()
+    let out = ""
+    loop (i: u64 = start + 1) {
+        if i >= n {
+            break .Err("unterminated string literal")
+        } else {
+            let b = source.byte(i)
+            if b == quote {
+                break .Ok((out.clone(), i + 1))
+            } else if b == 10 {
+                break .Err("newline inside string literal")
+            } else if b == 92 {
+                if i + 1 >= n {
+                    break .Err("unterminated escape in string literal")
+                } else {
+                    let e = source.byte(i + 1)
+                    if e == 110 {
+                        push_byte_str(mut out, 10)
+                        continue(i + 2)
+                    } else if e == 116 {
+                        push_byte_str(mut out, 9)
+                        continue(i + 2)
+                    } else if e == 114 {
+                        push_byte_str(mut out, 13)
+                        continue(i + 2)
+                    } else if e == 92 {
+                        push_byte_str(mut out, 92)
+                        continue(i + 2)
+                    } else if e == 34 {
+                        push_byte_str(mut out, 34)
+                        continue(i + 2)
+                    } else if e == 39 {
+                        push_byte_str(mut out, 39)
+                        continue(i + 2)
+                    } else if e == 97 {
+                        push_byte_str(mut out, 7)
+                        continue(i + 2)
+                    } else if e == 98 {
+                        push_byte_str(mut out, 8)
+                        continue(i + 2)
+                    } else if e == 102 {
+                        push_byte_str(mut out, 12)
+                        continue(i + 2)
+                    } else if e == 118 {
+                        push_byte_str(mut out, 11)
+                        continue(i + 2)
+                    } else if e == 120 {
+                        // \xHH, one or two hex digits
+                        let h1 = if i + 2 < n { hex_value(source.byte(i + 2)) } else { -1 }
+                        if h1 < 0 {
+                            break .Err("invalid \\x escape in string literal")
+                        } else {
+                            let h2 = if i + 3 < n { hex_value(source.byte(i + 3)) } else { -1 }
+                            if h2 >= 0 {
+                                push_byte_str(mut out, (h1 * 16 + h2).to_u8())
+                                continue(i + 4)
+                            } else {
+                                push_byte_str(mut out, h1.to_u8())
+                                continue(i + 3)
+                            }
+                        }
+                    } else if e >= 48 && e <= 55 {
+                        // octal escape, up to three digits
+                        let scanned = loop (j: u64 = i + 1, val: u64 = 0, count: u64 = 0) {
+                            if count < 3 && j < n && source.byte(j) >= 48 && source.byte(j) <= 55 {
+                                continue(j + 1, val * 8 + (source.byte(j) - 48).to_u64(), count + 1)
+                            } else {
+                                break (j, val)
+                            }
+                        }
+                        push_byte_str(mut out, (scanned.1 & 255).to_u8())
+                        continue(scanned.0)
+                    } else {
+                        break .Err("unknown escape in string literal")
+                    }
+                }
+            } else {
+                // copy one byte; multi-byte UTF-8 sequences are copied byte
+                // by byte and reassemble identically
+                let one = Vec.new<u8>()
+                one.push(b)
+                let piece = try { std.text.from_utf8(one)? }
+                    catch { std.Malformed { .. } => "" }
+                if piece.is_empty() {
+                    // part of a multi-byte sequence: collect the whole run
+                    // of high bytes and decode together
+                    let end = loop (j: u64 = i) {
+                        if j < n && source.byte(j) >= 128 { continue(j + 1) } else { break j }
+                    }
+                    out.push(source[i..end])
+                    continue(end)
+                } else {
+                    out.push(piece)
+                    continue(i + 1)
+                }
+            }
+        }
+    }
+}
+
+// ---------- parser ----------
+
+struct Parser {
+    toks: Vec<Token>
+    pos: u64
+}
+
+fn Parser.peek(p: Parser) -> Token {
+    if p.pos >= p.toks.len() {
+        Token { kind: "eof", text: "", line: 0, col: 0 }
+    } else {
+        p.toks[p.pos].clone()
+    }
+}
+
+fn Parser.advance(mut p: Parser) -> Token {
+    let t = p.peek()
+    if p.pos < p.toks.len() { p.pos += 1 }
+    t
+}
+
+fn Parser.at_eof(p: Parser) -> bool { p.peek().kind == "eof" }
+
+fn Parser.at_symbol(p: Parser, s: str) -> bool {
+    let t = p.peek()
+    t.kind == "symbol" && t.text == s
+}
+
+fn Parser.at_ident(p: Parser, s: str) -> bool {
+    let t = p.peek()
+    t.kind == "ident" && t.text == s
+}
+
+fn Parser.error(p: Parser, message: str) -> str {
+    let t = p.peek()
+    if t.kind == "eof" {
+        "${message} at end of input (line ${t.line})"
+    } else {
+        "${message} at ${t.line}:${t.col}, near \"${t.text}\""
+    }
+}
+
+fn Parser.expect_symbol(mut p: Parser, s: str) -> Result<(), str> {
+    if p.at_symbol(s) {
+        p.advance()
+        .Ok(())
+    } else {
+        .Err(p.error("expected '${s}'"))
+    }
+}
+
+fn Parser.expect_ident(mut p: Parser) -> Result<str, str> {
+    let t = p.peek()
+    if t.kind == "ident" {
+        p.advance()
+        .Ok(t.text.clone())
+    } else {
+        .Err(p.error("expected an identifier"))
+    }
+}
+
+fn Parser.expect_string(mut p: Parser) -> Result<str, str> {
+    let t = p.peek()
+    if t.kind == "string" {
+        p.advance()
+        let out = t.text.clone()
+        loop {
+            if p.peek().kind == "string" {
+                out.push(p.advance().text)
+                continue
+            } else {
+                break .Ok(out.clone())
+            }
+        }
+    } else {
+        .Err(p.error("expected a string literal"))
+    }
+}
+
+/// A possibly dotted name, with an optional leading dot kept.
+fn parse_dotted_name(mut p: Parser) -> Result<str, str> {
+    let out = ""
+    if p.at_symbol(".") {
+        p.advance()
+        out.push(".")
+    }
+    match p.expect_ident() {
+        .Err(m) => .Err(m.clone()),
+        .Ok(first) => {
+            out.push(first)
+            loop {
+                if p.at_symbol(".") {
+                    p.advance()
+                    match p.expect_ident() {
+                        .Ok(part) => {
+                            out.push(".")
+                            out.push(part)
+                            continue
+                        },
+                        .Err(m) => break .Err(m.clone()),
+                    }
+                } else {
+                    break .Ok(out.clone())
+                }
+            }
+        },
+    }
+}
+
+fn parse_int_literal(text: str) -> Result<i64, str> {
+    if text.starts_with("0x") || text.starts_with("0X") {
+        let rest = text[2..text.len()].clone()
+        loop (i: u64 = 0, acc: i64 = 0) {
+            if i >= rest.len() {
+                break .Ok(acc)
+            } else {
+                let v = hex_value(rest.byte(i))
+                if v < 0 {
+                    break .Err("invalid integer literal \"${text}\"")
+                } else if acc > 576460752303423487 {
+                    break .Err("integer literal \"${text}\" is too large")
+                } else {
+                    continue(i + 1, acc * 16 + v)
+                }
+            }
+        }
+    } else {
+        try { .Ok(std.num.parse_i64(text)?) }
+            catch { std.Malformed { .. } => .Err("invalid integer literal \"${text}\""),
+                    std.Overflow {} => .Err("integer literal \"${text}\" is too large") }
+    }
+}
+
+/// An optionally signed integer literal.
+fn parse_signed_int(mut p: Parser) -> Result<i64, str> {
+    let negative = if p.at_symbol("-") {
+        p.advance()
+        true
+    } else {
+        false
+    }
+    let t = p.peek()
+    if t.kind != "number" {
+        .Err(p.error("expected an integer"))
+    } else {
+        p.advance()
+        match parse_int_literal(t.text) {
+            .Ok(v) => .Ok(if negative { -v } else { v }),
+            .Err(m) => .Err(m.clone()),
+        }
+    }
+}
+
+/// Raw text of an option/default value: string (unquoted), number,
+/// identifier, signed number, or an aggregate { ... } kept verbatim-ish.
+fn parse_value_text(mut p: Parser) -> Result<str, str> {
+    let t = p.peek()
+    if t.kind == "string" {
+        p.expect_string()
+    } else if t.kind == "number" || t.kind == "ident" {
+        p.advance()
+        .Ok(t.text.clone())
+    } else if p.at_symbol("-") {
+        p.advance()
+        let inner = p.peek()
+        if inner.kind == "number" || inner.kind == "ident" {
+            p.advance()
+            .Ok("-${inner.text}")
+        } else {
+            .Err(p.error("expected a value after '-'"))
+        }
+    } else if p.at_symbol("{") {
+        // aggregate value: consume balanced braces, joining token text
+        let out = ""
+        loop (depth: u64 = 0) {
+            if p.at_eof() {
+                break .Err(p.error("unterminated aggregate option value"))
+            } else {
+                let tok = p.advance()
+                if tok.kind == "symbol" && tok.text == "{" {
+                    out.push("{ ")
+                    continue(depth + 1)
+                } else if tok.kind == "symbol" && tok.text == "}" {
+                    out.push("}")
+                    if depth <= 1 {
+                        break .Ok(out.clone())
+                    } else {
+                        out.push(" ")
+                        continue(depth - 1)
+                    }
+                } else {
+                    out.push(tok.text)
+                    out.push(" ")
+                    continue(depth)
+                }
+            }
+        }
+    } else {
+        .Err(p.error("expected a value"))
+    }
+}
+
+/// option name: plain dotted, or (custom.option).field.path
+fn parse_option_name(mut p: Parser) -> Result<str, str> {
+    if p.at_symbol("(") {
+        p.advance()
+        match parse_dotted_name(mut p) {
+            .Err(m) => .Err(m.clone()),
+            .Ok(inner) => match p.expect_symbol(")") {
+                .Err(m) => .Err(m.clone()),
+                .Ok(_) => {
+                    let out = "(${inner})"
+                    loop {
+                        if p.at_symbol(".") {
+                            p.advance()
+                            match p.expect_ident() {
+                                .Ok(part) => {
+                                    out.push(".")
+                                    out.push(part)
+                                    continue
+                                },
+                                .Err(m) => break .Err(m.clone()),
+                            }
+                        } else {
+                            break .Ok(out.clone())
+                        }
+                    }
+                },
+            },
+        }
+    } else {
+        parse_dotted_name(mut p)
+    }
+}
+
+/// Parse `option name = value;` (the leading `option` is current).
+fn parse_option_statement(mut p: Parser) -> Result<(str, str), str> {
+    p.advance()
+    match parse_option_name(mut p) {
+        .Err(m) => .Err(m.clone()),
+        .Ok(name) => match p.expect_symbol("=") {
+            .Err(m) => .Err(m.clone()),
+            .Ok(_) => match parse_value_text(mut p) {
+                .Err(m) => .Err(m.clone()),
+                .Ok(value) => match p.expect_symbol(";") {
+                    .Err(m) => .Err(m.clone()),
+                    .Ok(_) => .Ok((name, value)),
+                },
+            },
+        },
+    }
+}
+
+/// Field/enum-value options in [ ... ]; returns the pairs found.
+fn parse_bracket_options(mut p: Parser) -> Result<Vec<(str, str)>, str> {
+    let out = Vec.new<(str, str)>()
+    if !p.at_symbol("[") {
+        .Ok(out)
+    } else {
+        p.advance()
+        loop {
+            match parse_option_name(mut p) {
+                .Err(m) => break .Err(m.clone()),
+                .Ok(name) => match p.expect_symbol("=") {
+                    .Err(m) => break .Err(m.clone()),
+                    .Ok(_) => match parse_value_text(mut p) {
+                        .Err(m) => break .Err(m.clone()),
+                        .Ok(value) => {
+                            out.push((name, value))
+                            if p.at_symbol(",") {
+                                p.advance()
+                                continue
+                            } else {
+                                match p.expect_symbol("]") {
+                                    .Ok(_) => break .Ok(out.clone()),
+                                    .Err(m) => break .Err(m.clone()),
+                                }
+                            }
+                        },
+                    },
+                },
+            }
+        }
+    }
+}
+
+fn option_value(options: Vec<(str, str)>, name: str) -> Option<str> {
+    loop (i: u64 = 0) {
+        if i >= options.len() {
+            break .None
+        } else if options[i].0 == name {
+            break .Some(options[i].1.clone())
+        } else {
+            continue(i + 1)
+        }
+    }
+}
+
+fn empty_field() -> ProtoField {
+    ProtoField {
+        name: "",
+        type_name: "",
+        number: 0,
+        label: "",
+        oneof: "",
+        map_key: "",
+        map_value: "",
+        packed: false,
+        packed_set: false,
+        json_name: "",
+        default_value: "",
+        deprecated: false,
+    }
+}
+
+fn apply_field_options(mut field: ProtoField, options: Vec<(str, str)>) {
+    match option_value(options, "packed") {
+        .Some(v) => {
+            field.packed_set = true
+            field.packed = v == "true"
+        },
+        .None => {},
+    }
+    match option_value(options, "json_name") {
+        .Some(v) => field.json_name = v.clone(),
+        .None => {},
+    }
+    match option_value(options, "default") {
+        .Some(v) => field.default_value = v.clone(),
+        .None => {},
+    }
+    match option_value(options, "deprecated") {
+        .Some(v) => field.deprecated = v == "true",
+        .None => {},
+    }
+}
+
+/// One field inside a message or oneof. `oneof_name` is "" for plain fields.
+fn parse_field(mut p: Parser, oneof_name: str) -> Result<ProtoField, str> {
+    let field = empty_field()
+    field.oneof = oneof_name.clone()
+    if p.at_ident("optional") || p.at_ident("repeated") || p.at_ident("required") {
+        if !oneof_name.is_empty() {
+            return .Err(p.error("oneof fields take no label"))
+        }
+        field.label = p.advance().text.clone()
+    }
+    if p.at_ident("map") {
+        // map<key_type, value_type> name = number [options];
+        p.advance()
+        match p.expect_symbol("<") {
+            .Err(m) => return .Err(m.clone()),
+            .Ok(_) => {},
+        }
+        let key = match parse_dotted_name(mut p) {
+            .Ok(v) => v.clone(),
+            .Err(m) => return .Err(m.clone()),
+        }
+        match p.expect_symbol(",") {
+            .Err(m) => return .Err(m.clone()),
+            .Ok(_) => {},
+        }
+        let value = match parse_dotted_name(mut p) {
+            .Ok(v) => v.clone(),
+            .Err(m) => return .Err(m.clone()),
+        }
+        match p.expect_symbol(">") {
+            .Err(m) => return .Err(m.clone()),
+            .Ok(_) => {},
+        }
+        field.type_name = "map"
+        field.map_key = key
+        field.map_value = value
+        if field.label == "repeated" {
+            return .Err(p.error("map fields cannot be repeated"))
+        }
+        field.label = "repeated"
+    } else {
+        let type_name = match parse_dotted_name(mut p) {
+            .Ok(v) => v.clone(),
+            .Err(m) => return .Err(m.clone()),
+        }
+        field.type_name = type_name
+    }
+    let name = match p.expect_ident() {
+        .Ok(v) => v.clone(),
+        .Err(m) => return .Err(m.clone()),
+    }
+    field.name = name
+    match p.expect_symbol("=") {
+        .Err(m) => return .Err(m.clone()),
+        .Ok(_) => {},
+    }
+    let number = match parse_signed_int(mut p) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    if number < 0 {
+        return .Err(p.error("field number must be positive"))
+    }
+    field.number = number.to_u64()
+    let options = match parse_bracket_options(mut p) {
+        .Ok(v) => v.clone(),
+        .Err(m) => return .Err(m.clone()),
+    }
+    apply_field_options(mut field, options)
+    match p.expect_symbol(";") {
+        .Err(m) => .Err(m.clone()),
+        .Ok(_) => .Ok(field),
+    }
+}
+
+/// reserved 2, 9 to 11, 15 to max;  /  reserved "foo", "bar";
+/// Returns (ranges, names); one of the two is empty.
+fn parse_reserved(mut p: Parser) -> Result<(Vec<(i64, i64)>, Vec<str>), str> {
+    p.advance()
+    let ranges = Vec.new<(i64, i64)>()
+    let names = Vec.new<str>()
+    loop {
+        if p.peek().kind == "string" {
+            match p.expect_string() {
+                .Ok(v) => names.push(v),
+                .Err(m) => break .Err(m.clone()),
+            }
+        } else if p.peek().kind == "ident" && !p.at_ident("to") && !p.at_ident("max") {
+            // bare reserved names are also accepted by protoc
+            names.push(p.advance().text.clone())
+        } else {
+            let lo = match parse_signed_int(mut p) {
+                .Ok(v) => v,
+                .Err(m) => break .Err(m.clone()),
+            }
+            if p.at_ident("to") {
+                p.advance()
+                if p.at_ident("max") {
+                    p.advance()
+                    ranges.push((lo, MAX_FIELD_NUMBER.to_i64()))
+                } else {
+                    match parse_signed_int(mut p) {
+                        .Ok(hi) => ranges.push((lo, hi)),
+                        .Err(m) => break .Err(m.clone()),
+                    }
+                }
+            } else {
+                ranges.push((lo, lo))
+            }
+        }
+        if p.at_symbol(",") {
+            p.advance()
+            continue
+        } else {
+            match p.expect_symbol(";") {
+                .Ok(_) => break .Ok((ranges.clone(), names.clone())),
+                .Err(m) => break .Err(m.clone()),
+            }
+        }
+    }
+}
+
+fn skip_balanced_block(mut p: Parser) -> Result<(), str> {
+    match p.expect_symbol("{") {
+        .Err(m) => .Err(m.clone()),
+        .Ok(_) => loop (depth: u64 = 1) {
+            if p.at_eof() {
+                break .Err(p.error("unterminated block"))
+            } else {
+                let tok = p.advance()
+                if tok.kind == "symbol" && tok.text == "{" {
+                    continue(depth + 1)
+                } else if tok.kind == "symbol" && tok.text == "}" {
+                    if depth <= 1 {
+                        break .Ok(())
+                    } else {
+                        continue(depth - 1)
+                    }
+                } else {
+                    continue(depth)
+                }
+            }
+        },
+    }
+}
+
+fn skip_to_semicolon(mut p: Parser) -> Result<(), str> {
+    loop {
+        if p.at_eof() {
+            break .Err(p.error("expected ';'"))
+        } else if p.at_symbol(";") {
+            p.advance()
+            break .Ok(())
+        } else if p.at_symbol("{") {
+            match skip_balanced_block(mut p) {
+                .Ok(_) => continue,
+                .Err(m) => break .Err(m.clone()),
+            }
+        } else {
+            p.advance()
+            continue
+        }
+    }
+}
+
+fn parse_enum(mut p: Parser) -> Result<ProtoEnum, str> {
+    p.advance()
+    let name = match p.expect_ident() {
+        .Ok(v) => v.clone(),
+        .Err(m) => return .Err(m.clone()),
+    }
+    let result = ProtoEnum {
+        name: name,
+        values: Vec.new<ProtoEnumValue>(),
+        options: Vec.new<(str, str)>(),
+        reserved_ranges: Vec.new<(i64, i64)>(),
+        reserved_names: Vec.new<str>(),
+    }
+    match p.expect_symbol("{") {
+        .Err(m) => return .Err(m.clone()),
+        .Ok(_) => {},
+    }
+    loop {
+        if p.at_symbol("}") {
+            p.advance()
+            break .Ok(result.clone())
+        } else if p.at_eof() {
+            break .Err(p.error("unterminated enum ${result.name}"))
+        } else if p.at_symbol(";") {
+            p.advance()
+            continue
+        } else if p.at_ident("option") {
+            match parse_option_statement(mut p) {
+                .Ok(pair) => {
+                    result.options.push(pair)
+                    continue
+                },
+                .Err(m) => break .Err(m.clone()),
+            }
+        } else if p.at_ident("reserved") {
+            match parse_reserved(mut p) {
+                .Ok(pair) => {
+                    for r in pair.0 { result.reserved_ranges.push(r) }
+                    for n in pair.1 { result.reserved_names.push(n.clone()) }
+                    continue
+                },
+                .Err(m) => break .Err(m.clone()),
+            }
+        } else {
+            let value_name = match p.expect_ident() {
+                .Ok(v) => v.clone(),
+                .Err(m) => break .Err(m.clone()),
+            }
+            match p.expect_symbol("=") {
+                .Err(m) => break .Err(m.clone()),
+                .Ok(_) => {},
+            }
+            let number = match parse_signed_int(mut p) {
+                .Ok(v) => v,
+                .Err(m) => break .Err(m.clone()),
+            }
+            match parse_bracket_options(mut p) {
+                .Err(m) => break .Err(m.clone()),
+                .Ok(_) => {},
+            }
+            match p.expect_symbol(";") {
+                .Err(m) => break .Err(m.clone()),
+                .Ok(_) => {
+                    result.values.push(ProtoEnumValue { name: value_name, number: number })
+                    continue
+                },
+            }
+        }
+    }
+}
+
+fn parse_message(mut p: Parser) -> Result<ProtoMessage, str> {
+    p.advance()
+    let name = match p.expect_ident() {
+        .Ok(v) => v.clone(),
+        .Err(m) => return .Err(m.clone()),
+    }
+    let result = ProtoMessage {
+        name: name,
+        fields: Vec.new<ProtoField>(),
+        messages: Vec.new<ProtoMessage>(),
+        enums: Vec.new<ProtoEnum>(),
+        options: Vec.new<(str, str)>(),
+        reserved_ranges: Vec.new<(u64, u64)>(),
+        reserved_names: Vec.new<str>(),
+    }
+    match p.expect_symbol("{") {
+        .Err(m) => return .Err(m.clone()),
+        .Ok(_) => {},
+    }
+    loop {
+        if p.at_symbol("}") {
+            p.advance()
+            break .Ok(result.clone())
+        } else if p.at_eof() {
+            break .Err(p.error("unterminated message ${result.name}"))
+        } else if p.at_symbol(";") {
+            p.advance()
+            continue
+        } else if p.at_ident("message") {
+            match parse_message(mut p) {
+                .Ok(inner) => {
+                    result.messages.push(inner)
+                    continue
+                },
+                .Err(m) => break .Err(m.clone()),
+            }
+        } else if p.at_ident("enum") {
+            match parse_enum(mut p) {
+                .Ok(inner) => {
+                    result.enums.push(inner)
+                    continue
+                },
+                .Err(m) => break .Err(m.clone()),
+            }
+        } else if p.at_ident("option") {
+            match parse_option_statement(mut p) {
+                .Ok(pair) => {
+                    result.options.push(pair)
+                    continue
+                },
+                .Err(m) => break .Err(m.clone()),
+            }
+        } else if p.at_ident("reserved") {
+            match parse_reserved(mut p) {
+                .Ok(pair) => {
+                    for r in pair.0 {
+                        if r.0 < 0 || r.1 < r.0 {
+                            return .Err(p.error("invalid reserved range ${r.0} to ${r.1}"))
+                        }
+                        result.reserved_ranges.push((r.0.to_u64(), r.1.to_u64()))
+                    }
+                    for n in pair.1 { result.reserved_names.push(n.clone()) }
+                    continue
+                },
+                .Err(m) => break .Err(m.clone()),
+            }
+        } else if p.at_ident("oneof") {
+            p.advance()
+            let oneof_name = match p.expect_ident() {
+                .Ok(v) => v.clone(),
+                .Err(m) => break .Err(m.clone()),
+            }
+            match p.expect_symbol("{") {
+                .Err(m) => break .Err(m.clone()),
+                .Ok(_) => {},
+            }
+            let inner_result: Result<(), str> = loop {
+                if p.at_symbol("}") {
+                    p.advance()
+                    break .Ok(())
+                } else if p.at_eof() {
+                    break .Err(p.error("unterminated oneof ${oneof_name}"))
+                } else if p.at_symbol(";") {
+                    p.advance()
+                    continue
+                } else if p.at_ident("option") {
+                    match parse_option_statement(mut p) {
+                        .Ok(_) => continue,
+                        .Err(m) => break .Err(m.clone()),
+                    }
+                } else {
+                    match parse_field(mut p, oneof_name) {
+                        .Ok(field) => {
+                            result.fields.push(field)
+                            continue
+                        },
+                        .Err(m) => break .Err(m.clone()),
+                    }
+                }
+            }
+            match inner_result {
+                .Ok(_) => continue,
+                .Err(m) => break .Err(m.clone()),
+            }
+        } else if p.at_ident("extensions") || p.at_ident("extend") {
+            // proto2 extension ranges/blocks: outside this subset, skipped
+            // so the rest of the schema still parses.
+            p.advance()
+            match skip_to_semicolon(mut p) {
+                .Ok(_) => continue,
+                .Err(m) => break .Err(m.clone()),
+            }
+        } else if p.at_ident("group") {
+            break .Err(p.error("proto2 groups are not supported"))
+        } else {
+            match parse_field(mut p, "") {
+                .Ok(field) => {
+                    result.fields.push(field)
+                    continue
+                },
+                .Err(m) => break .Err(m.clone()),
+            }
+        }
+    }
+}
+
+fn parse_rpc_type(mut p: Parser) -> Result<(str, bool), str> {
+    match p.expect_symbol("(") {
+        .Err(m) => return .Err(m.clone()),
+        .Ok(_) => {},
+    }
+    let streaming = if p.at_ident("stream") {
+        p.advance()
+        true
+    } else {
+        false
+    }
+    let type_name = match parse_dotted_name(mut p) {
+        .Ok(v) => v.clone(),
+        .Err(m) => return .Err(m.clone()),
+    }
+    match p.expect_symbol(")") {
+        .Err(m) => .Err(m.clone()),
+        .Ok(_) => .Ok((type_name, streaming)),
+    }
+}
+
+fn parse_service(mut p: Parser) -> Result<ProtoService, str> {
+    p.advance()
+    let name = match p.expect_ident() {
+        .Ok(v) => v.clone(),
+        .Err(m) => return .Err(m.clone()),
+    }
+    let result = ProtoService {
+        name: name,
+        methods: Vec.new<ProtoMethod>(),
+        options: Vec.new<(str, str)>(),
+    }
+    match p.expect_symbol("{") {
+        .Err(m) => return .Err(m.clone()),
+        .Ok(_) => {},
+    }
+    loop {
+        if p.at_symbol("}") {
+            p.advance()
+            break .Ok(result.clone())
+        } else if p.at_eof() {
+            break .Err(p.error("unterminated service ${result.name}"))
+        } else if p.at_symbol(";") {
+            p.advance()
+            continue
+        } else if p.at_ident("option") {
+            match parse_option_statement(mut p) {
+                .Ok(pair) => {
+                    result.options.push(pair)
+                    continue
+                },
+                .Err(m) => break .Err(m.clone()),
+            }
+        } else if p.at_ident("rpc") {
+            p.advance()
+            let method_name = match p.expect_ident() {
+                .Ok(v) => v.clone(),
+                .Err(m) => break .Err(m.clone()),
+            }
+            let request = match parse_rpc_type(mut p) {
+                .Ok(v) => v,
+                .Err(m) => break .Err(m.clone()),
+            }
+            if !p.at_ident("returns") {
+                break .Err(p.error("expected 'returns' in rpc ${method_name}"))
+            }
+            p.advance()
+            let response = match parse_rpc_type(mut p) {
+                .Ok(v) => v,
+                .Err(m) => break .Err(m.clone()),
+            }
+            let method = ProtoMethod {
+                name: method_name,
+                request: request.0.clone(),
+                response: response.0.clone(),
+                client_streaming: request.1,
+                server_streaming: response.1,
+                options: Vec.new<(str, str)>(),
+            }
+            if p.at_symbol(";") {
+                p.advance()
+                result.methods.push(method)
+                continue
+            } else if p.at_symbol("{") {
+                p.advance()
+                let inner_result: Result<(), str> = loop {
+                    if p.at_symbol("}") {
+                        p.advance()
+                        break .Ok(())
+                    } else if p.at_eof() {
+                        break .Err(p.error("unterminated rpc body"))
+                    } else if p.at_symbol(";") {
+                        p.advance()
+                        continue
+                    } else if p.at_ident("option") {
+                        match parse_option_statement(mut p) {
+                            .Ok(pair) => {
+                                method.options.push(pair)
+                                continue
+                            },
+                            .Err(m) => break .Err(m.clone()),
+                        }
+                    } else {
+                        break .Err(p.error("expected an option inside rpc body"))
+                    }
+                }
+                match inner_result {
+                    .Ok(_) => {
+                        result.methods.push(method)
+                        continue
+                    },
+                    .Err(m) => break .Err(m.clone()),
+                }
+            } else {
+                break .Err(p.error("expected ';' or '{' after rpc signature"))
+            }
+        } else {
+            break .Err(p.error("expected 'rpc' or 'option' inside service"))
+        }
+    }
+}
+
+/// Parse a whole .proto file.
+pub fn parse_proto(source: str) -> Result<ProtoFile, str> {
+    let toks = match tokenize(source) {
+        .Ok(v) => v.clone(),
+        .Err(m) => return .Err(m.clone()),
+    }
+    let p = Parser { toks: toks, pos: 0 }
+    let file = ProtoFile {
+        syntax: "",
+        package: "",
+        imports: Vec.new<str>(),
+        options: Vec.new<(str, str)>(),
+        messages: Vec.new<ProtoMessage>(),
+        enums: Vec.new<ProtoEnum>(),
+        services: Vec.new<ProtoService>(),
+    }
+    loop {
+        if p.at_eof() {
+            break .Ok(file.clone())
+        } else if p.at_symbol(";") {
+            p.advance()
+            continue
+        } else if p.at_ident("syntax") {
+            p.advance()
+            match p.expect_symbol("=") {
+                .Err(m) => break .Err(m.clone()),
+                .Ok(_) => {},
+            }
+            match p.expect_string() {
+                .Ok(v) => file.syntax = v.clone(),
+                .Err(m) => break .Err(m.clone()),
+            }
+            match p.expect_symbol(";") {
+                .Err(m) => break .Err(m.clone()),
+                .Ok(_) => continue,
+            }
+        } else if p.at_ident("package") {
+            p.advance()
+            match parse_dotted_name(mut p) {
+                .Ok(v) => file.package = v.clone(),
+                .Err(m) => break .Err(m.clone()),
+            }
+            match p.expect_symbol(";") {
+                .Err(m) => break .Err(m.clone()),
+                .Ok(_) => continue,
+            }
+        } else if p.at_ident("import") {
+            p.advance()
+            if p.at_ident("public") || p.at_ident("weak") {
+                p.advance()
+            }
+            match p.expect_string() {
+                .Ok(v) => file.imports.push(v),
+                .Err(m) => break .Err(m.clone()),
+            }
+            match p.expect_symbol(";") {
+                .Err(m) => break .Err(m.clone()),
+                .Ok(_) => continue,
+            }
+        } else if p.at_ident("option") {
+            match parse_option_statement(mut p) {
+                .Ok(pair) => {
+                    file.options.push(pair)
+                    continue
+                },
+                .Err(m) => break .Err(m.clone()),
+            }
+        } else if p.at_ident("message") {
+            match parse_message(mut p) {
+                .Ok(msg) => {
+                    file.messages.push(msg)
+                    continue
+                },
+                .Err(m) => break .Err(m.clone()),
+            }
+        } else if p.at_ident("enum") {
+            match parse_enum(mut p) {
+                .Ok(en) => {
+                    file.enums.push(en)
+                    continue
+                },
+                .Err(m) => break .Err(m.clone()),
+            }
+        } else if p.at_ident("service") {
+            match parse_service(mut p) {
+                .Ok(svc) => {
+                    file.services.push(svc)
+                    continue
+                },
+                .Err(m) => break .Err(m.clone()),
+            }
+        } else if p.at_ident("extend") {
+            p.advance()
+            match skip_to_semicolon(mut p) {
+                .Ok(_) => continue,
+                .Err(m) => break .Err(m.clone()),
+            }
+        } else {
+            break .Err(p.error("unexpected top-level statement"))
+        }
+    }
+}
+
+// ---------- schema helpers ----------
+
+pub fn is_scalar_type(type_name: str) -> bool {
+    type_name == "double" || type_name == "float"
+        || type_name == "int32" || type_name == "int64"
+        || type_name == "uint32" || type_name == "uint64"
+        || type_name == "sint32" || type_name == "sint64"
+        || type_name == "fixed32" || type_name == "fixed64"
+        || type_name == "sfixed32" || type_name == "sfixed64"
+        || type_name == "bool" || type_name == "string" || type_name == "bytes"
+}
+
+/// Wire type for a scalar type; .None for message/enum/map types, whose
+/// encoding depends on their definition (messages and maps are LEN).
+pub fn scalar_wire_type(type_name: str) -> Option<u64> {
+    if type_name == "int32" || type_name == "int64"
+        || type_name == "uint32" || type_name == "uint64"
+        || type_name == "sint32" || type_name == "sint64"
+        || type_name == "bool" {
+        .Some(WIRE_VARINT)
+    } else if type_name == "fixed64" || type_name == "sfixed64" || type_name == "double" {
+        .Some(WIRE_FIXED64)
+    } else if type_name == "string" || type_name == "bytes" {
+        .Some(WIRE_LEN)
+    } else if type_name == "fixed32" || type_name == "sfixed32" || type_name == "float" {
+        .Some(WIRE_FIXED32)
+    } else {
+        .None
+    }
+}
+
+pub fn is_packable_type(type_name: str) -> bool {
+    is_scalar_type(type_name) && type_name != "string" && type_name != "bytes"
+}
+
+/// Whether a repeated field travels packed: explicit [packed = ...] wins,
+/// otherwise proto3 packs packable repeated fields by default.
+pub fn effective_packed(field: ProtoField, syntax: str) -> bool {
+    if field.packed_set {
+        field.packed
+    } else {
+        syntax == "proto3" && field.label == "repeated" && is_packable_type(field.type_name)
+    }
+}
+
+/// The default JSON name for a field: snake_case becomes camelCase.
+pub fn json_name_for(field_name: str) -> str {
+    let out = ""
+    loop (i: u64 = 0, capitalize_next: bool = false) {
+        if i >= field_name.len() {
+            break out.clone()
+        } else {
+            let b = field_name.byte(i)
+            if b == 95 {
+                continue(i + 1, true)
+            } else if capitalize_next && b >= 97 && b <= 122 {
+                push_byte_str(mut out, b - 32)
+                continue(i + 1, false)
+            } else {
+                out.push(field_name[i..i + 1])
+                continue(i + 1, false)
+            }
+        }
+    }
+}
+
+pub fn field_json_name(field: ProtoField) -> str {
+    if field.json_name.is_empty() {
+        json_name_for(field.name)
+    } else {
+        field.json_name.clone()
+    }
+}
+
+pub fn message_named(file: ProtoFile, name: str) -> Option<ProtoMessage> {
+    loop (i: u64 = 0) {
+        if i >= file.messages.len() {
+            break .None
+        } else if file.messages[i].name == name {
+            break .Some(file.messages[i].clone())
+        } else {
+            continue(i + 1)
+        }
+    }
+}
+
+pub fn enum_named(file: ProtoFile, name: str) -> Option<ProtoEnum> {
+    loop (i: u64 = 0) {
+        if i >= file.enums.len() {
+            break .None
+        } else if file.enums[i].name == name {
+            break .Some(file.enums[i].clone())
+        } else {
+            continue(i + 1)
+        }
+    }
+}
+
+pub fn service_named(file: ProtoFile, name: str) -> Option<ProtoService> {
+    loop (i: u64 = 0) {
+        if i >= file.services.len() {
+            break .None
+        } else if file.services[i].name == name {
+            break .Some(file.services[i].clone())
+        } else {
+            continue(i + 1)
+        }
+    }
+}
+
+pub fn field_by_number(message: ProtoMessage, number: u64) -> Option<ProtoField> {
+    loop (i: u64 = 0) {
+        if i >= message.fields.len() {
+            break .None
+        } else if message.fields[i].number == number {
+            break .Some(message.fields[i].clone())
+        } else {
+            continue(i + 1)
+        }
+    }
+}
+
+pub fn field_by_name(message: ProtoMessage, name: str) -> Option<ProtoField> {
+    loop (i: u64 = 0) {
+        if i >= message.fields.len() {
+            break .None
+        } else if message.fields[i].name == name {
+            break .Some(message.fields[i].clone())
+        } else {
+            continue(i + 1)
+        }
+    }
+}
+
+pub fn method_kind(method: ProtoMethod) -> str {
+    if method.client_streaming && method.server_streaming {
+        "bidi_streaming"
+    } else if method.client_streaming {
+        "client_streaming"
+    } else if method.server_streaming {
+        "server_streaming"
+    } else {
+        "unary"
+    }
+}
+
+/// (method_path, request_type, response_type, kind) for every rpc in the
+/// file: the table a server dispatcher or client stub is built from.
+pub fn dispatch_table(file: ProtoFile) -> Vec<(str, str, str, str)> {
+    let out = Vec.new<(str, str, str, str)>()
+    for svc in file.services {
+        for method in svc.methods {
+            out.push((
+                method_path(file.package, svc.name, method.name),
+                method.request.clone(),
+                method.response.clone(),
+                method_kind(method.clone()),
+            ))
+        }
+    }
+    out
+}
+
+// ---------- validation ----------
+
+fn validate_message(message: ProtoMessage, syntax: str, mut problems: Vec<str>) {
+    let seen_numbers = Vec.new<u64>()
+    let seen_names = Vec.new<str>()
+    let seen_json = Vec.new<str>()
+    for field in message.fields {
+        if !valid_field_number(field.number) {
+            problems.push("message ${message.name}: field ${field.name} has invalid number ${field.number}")
+        }
+        if seen_numbers.contains(field.number) {
+            problems.push("message ${message.name}: duplicate field number ${field.number}")
+        }
+        seen_numbers.push(field.number)
+        if seen_names.contains(field.name) {
+            problems.push("message ${message.name}: duplicate field name ${field.name}")
+        }
+        seen_names.push(field.name.clone())
+        let json = field_json_name(field)
+        if seen_json.contains(json) {
+            problems.push("message ${message.name}: duplicate json_name ${json}")
+        }
+        seen_json.push(json)
+        for range in message.reserved_ranges {
+            if field.number >= range.0 && field.number <= range.1 {
+                problems.push("message ${message.name}: field ${field.name} uses reserved number ${field.number}")
+            }
+        }
+        if message.reserved_names.contains(field.name) {
+            problems.push("message ${message.name}: field name ${field.name} is reserved")
+        }
+        if field.type_name == "map" {
+            let key_ok = field.map_key == "int32" || field.map_key == "int64"
+                || field.map_key == "uint32" || field.map_key == "uint64"
+                || field.map_key == "sint32" || field.map_key == "sint64"
+                || field.map_key == "fixed32" || field.map_key == "fixed64"
+                || field.map_key == "sfixed32" || field.map_key == "sfixed64"
+                || field.map_key == "bool" || field.map_key == "string"
+            if !key_ok {
+                problems.push("message ${message.name}: map field ${field.name} has invalid key type ${field.map_key}")
+            }
+        }
+        if syntax == "proto3" && field.label == "required" {
+            problems.push("message ${message.name}: field ${field.name} uses required, which proto3 removed")
+        }
+    }
+    for inner in message.messages {
+        validate_message(inner, syntax, mut problems)
+    }
+    for en in message.enums {
+        validate_enum(en, syntax, mut problems)
+    }
+}
+
+fn validate_enum(en: ProtoEnum, syntax: str, mut problems: Vec<str>) {
+    if syntax == "proto3" && !en.values.is_empty() && en.values[0].number != 0 {
+        problems.push("enum ${en.name}: first value must be zero in proto3")
+    }
+    let allow_alias = match option_value(en.options, "allow_alias") {
+        .Some(v) => v == "true",
+        .None => false,
+    }
+    let seen_names = Vec.new<str>()
+    let seen_numbers = Vec.new<i64>()
+    for value in en.values {
+        if seen_names.contains(value.name) {
+            problems.push("enum ${en.name}: duplicate value name ${value.name}")
+        }
+        seen_names.push(value.name.clone())
+        if !allow_alias && seen_numbers.contains(value.number) {
+            problems.push("enum ${en.name}: duplicate value number ${value.number} (set allow_alias to permit)")
+        }
+        seen_numbers.push(value.number)
+        if en.reserved_names.contains(value.name) {
+            problems.push("enum ${en.name}: value name ${value.name} is reserved")
+        }
+        for range in en.reserved_ranges {
+            if value.number >= range.0 && value.number <= range.1 {
+                problems.push("enum ${en.name}: value ${value.name} uses reserved number ${value.number}")
+            }
+        }
+    }
+}
+
+/// Structural checks protoc would also make. An empty result means the
+/// schema is internally consistent; cross-file type resolution is not
+/// attempted, since imports are recorded rather than fetched.
+pub fn validate_proto(file: ProtoFile) -> Vec<str> {
+    let problems = Vec.new<str>()
+    if file.syntax != "" && file.syntax != "proto2" && file.syntax != "proto3" {
+        problems.push("unknown syntax \"${file.syntax}\" (expected proto2 or proto3)")
+    }
+    let syntax = if file.syntax.is_empty() { "proto2" } else { file.syntax.clone() }
+    let top_names = Vec.new<str>()
+    for message in file.messages {
+        if top_names.contains(message.name) {
+            problems.push("duplicate top-level name ${message.name}")
+        }
+        top_names.push(message.name.clone())
+        validate_message(message, syntax, mut problems)
+    }
+    for en in file.enums {
+        if top_names.contains(en.name) {
+            problems.push("duplicate top-level name ${en.name}")
+        }
+        top_names.push(en.name.clone())
+        validate_enum(en, syntax, mut problems)
+    }
+    for svc in file.services {
+        if top_names.contains(svc.name) {
+            problems.push("duplicate top-level name ${svc.name}")
+        }
+        top_names.push(svc.name.clone())
+        let method_names = Vec.new<str>()
+        for method in svc.methods {
+            if method_names.contains(method.name) {
+                problems.push("service ${svc.name}: duplicate method ${method.name}")
+            }
+            method_names.push(method.name.clone())
+        }
+    }
+    problems
+}
