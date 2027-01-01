@@ -1,0 +1,2759 @@
+namespace bloodstack_grpc
+
+// HTTP/2 framing (RFC 9113) and HPACK header compression (RFC 7541)
+// in pure Blood, plus the gRPC-over-HTTP/2 header/trailer shapes.
+//
+// Scope, stated plainly: this file is the byte layer. It turns the
+// bytes a socket delivers into header blocks, DATA payloads, and
+// control events, and turns calls back into wire bytes -- client
+// connection preface, SETTINGS, HEADERS/CONTINUATION, DATA,
+// WINDOW_UPDATE flow control, PING, GOAWAY, and RST_STREAM. It does
+// not open sockets and does not do TLS/ALPN: the package declares
+// caps: [] and stays that way, so the caller owns the TCP/TLS stream
+// (h2c prior-knowledge, or TLS with ALPN "h2" negotiated by the
+// caller's TLS stack) and pumps bytes through H2Connection.receive
+// and the send_* methods. Server push is refused: the advertised
+// SETTINGS_ENABLE_PUSH is 0 and PUSH_PROMISE is a connection error.
+//
+// Fail-closed framing: every length, stream id, flag combination,
+// pseudo-header rule, and flow-control window is checked before any
+// payload is delivered, and a malformed connection poisons the
+// H2Connection -- after a framing error the byte stream cannot be
+// resynchronised onto attacker-chosen frame boundaries, so the only
+// legal next step is GOAWAY and close. Header names must arrive
+// lowercase, connection-specific fields are refused, and header
+// strings must be valid UTF-8 (invalid bytes are an error, never a
+// silently emptied string).
+
+// ---------- frame types, flags, error codes, settings ----------
+
+pub const H2_FRAME_DATA: u64 = 0
+pub const H2_FRAME_HEADERS: u64 = 1
+pub const H2_FRAME_PRIORITY: u64 = 2
+pub const H2_FRAME_RST_STREAM: u64 = 3
+pub const H2_FRAME_SETTINGS: u64 = 4
+pub const H2_FRAME_PUSH_PROMISE: u64 = 5
+pub const H2_FRAME_PING: u64 = 6
+pub const H2_FRAME_GOAWAY: u64 = 7
+pub const H2_FRAME_WINDOW_UPDATE: u64 = 8
+pub const H2_FRAME_CONTINUATION: u64 = 9
+
+pub const H2_FLAG_END_STREAM: u64 = 1
+pub const H2_FLAG_ACK: u64 = 1
+pub const H2_FLAG_END_HEADERS: u64 = 4
+pub const H2_FLAG_PADDED: u64 = 8
+pub const H2_FLAG_PRIORITY: u64 = 32
+
+pub const H2_ERR_NO_ERROR: u64 = 0
+pub const H2_ERR_PROTOCOL_ERROR: u64 = 1
+pub const H2_ERR_INTERNAL_ERROR: u64 = 2
+pub const H2_ERR_FLOW_CONTROL_ERROR: u64 = 3
+pub const H2_ERR_SETTINGS_TIMEOUT: u64 = 4
+pub const H2_ERR_STREAM_CLOSED: u64 = 5
+pub const H2_ERR_FRAME_SIZE_ERROR: u64 = 6
+pub const H2_ERR_REFUSED_STREAM: u64 = 7
+pub const H2_ERR_CANCEL: u64 = 8
+pub const H2_ERR_COMPRESSION_ERROR: u64 = 9
+pub const H2_ERR_CONNECT_ERROR: u64 = 10
+pub const H2_ERR_ENHANCE_YOUR_CALM: u64 = 11
+pub const H2_ERR_INADEQUATE_SECURITY: u64 = 12
+pub const H2_ERR_HTTP_1_1_REQUIRED: u64 = 13
+
+pub const H2_SETTING_HEADER_TABLE_SIZE: u64 = 1
+pub const H2_SETTING_ENABLE_PUSH: u64 = 2
+pub const H2_SETTING_MAX_CONCURRENT_STREAMS: u64 = 3
+pub const H2_SETTING_INITIAL_WINDOW_SIZE: u64 = 4
+pub const H2_SETTING_MAX_FRAME_SIZE: u64 = 5
+pub const H2_SETTING_MAX_HEADER_LIST_SIZE: u64 = 6
+
+// Bounds for untrusted input. A peer that needs more must be refused
+// explicitly, not accommodated by growing memory without limit.
+pub const H2_DEFAULT_MAX_FRAME_PAYLOAD: u64 = 16384
+pub const H2_MAX_FRAME_PAYLOAD_LIMIT: u64 = 16777215
+pub const H2_DEFAULT_HEADER_TABLE_SIZE: u64 = 4096
+pub const H2_DEFAULT_MAX_CONCURRENT_STREAMS: u64 = 128
+// Whole header block (HEADERS + CONTINUATION fragments together) and
+// the decoded header list (sum of name+value+32 per field, the
+// SETTINGS_MAX_HEADER_LIST_SIZE accounting). A CONTINUATION flood is
+// bounded by both bytes and frame count.
+pub const H2_MAX_HEADER_BLOCK_BYTES: u64 = 65536
+pub const H2_MAX_HEADER_BLOCK_FRAMES: u64 = 32
+pub const H2_MAX_HEADER_LIST_BYTES: u64 = 65536
+pub const H2_MAX_HEADER_FIELDS: u64 = 256
+pub const H2_MAX_HEADER_NAME_BYTES: u64 = 1024
+pub const H2_MAX_HEADER_VALUE_BYTES: u64 = 32768
+// Buffered-but-unparsed connection bytes. One maximal frame plus a
+// header block must fit; beyond that the caller is not draining.
+pub const H2_MAX_BUFFERED_BYTES: u64 = 1048576
+pub const H2_MAX_STREAM_ID: u64 = 2147483647
+
+pub const H2_STREAM_IDLE: u64 = 0
+pub const H2_STREAM_OPEN: u64 = 1
+pub const H2_STREAM_HALF_CLOSED_REMOTE: u64 = 2
+pub const H2_STREAM_HALF_CLOSED_LOCAL: u64 = 3
+pub const H2_STREAM_CLOSED: u64 = 4
+
+/// The 24-byte client connection preface (RFC 9113 section 3.4).
+pub fn h2_client_preface() -> Vec<u8> {
+    let text = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+    let out = Vec.new<u8>()
+    for i in 0..text.len() { out.push(text.byte(i)) }
+    out
+}
+
+fn h2_put_u32(mut out: Vec<u8>, v: u64) {
+    out.push(((v >> 24) & 255).to_u8())
+    out.push(((v >> 16) & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+    out.push((v & 255).to_u8())
+}
+
+fn h2_get_u32(data: [u8], pos: u64) -> u64 {
+    (data[pos].to_u64() << 24) | (data[pos + 1].to_u64() << 16)
+        | (data[pos + 2].to_u64() << 8) | data[pos + 3].to_u64()
+}
+
+
+fn h2_copy(data: [u8], from: u64, to: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(to - from)
+    loop (i: u64 = from) {
+        if i >= to {
+            break out
+        } else {
+            out.push(data[i])
+            continue(i + 1)
+        }
+    }
+}
+
+pub struct H2Frame {
+    frame_type: u64
+    flags: u64
+    stream_id: u64
+    payload: Vec<u8>
+}
+
+/// One frame: 24-bit length, type, flags, 31-bit stream id, payload.
+/// Refuses payloads the 24-bit length cannot express and stream ids
+/// with the reserved bit set -- neither is ever truncated or masked
+/// on the way out.
+pub fn encode_h2_frame_checked(frame_type: u64, flags: u64,
+        stream_id: u64, payload: [u8]) -> Result<Vec<u8>, str> {
+    if frame_type > 255 || flags > 255 {
+        .Err("http2 frame type and flags must each fit in one byte")
+    } else if stream_id > H2_MAX_STREAM_ID {
+        .Err("http2 stream id ${stream_id} exceeds the 31-bit maximum")
+    } else if payload.len() > H2_MAX_FRAME_PAYLOAD_LIMIT {
+        .Err("http2 frame payload of ${payload.len()} bytes exceeds the 24-bit length maximum")
+    } else {
+        let out = Vec.with_capacity<u8>(9 + payload.len())
+        out.push(((payload.len() >> 16) & 255).to_u8())
+        out.push(((payload.len() >> 8) & 255).to_u8())
+        out.push((payload.len() & 255).to_u8())
+        out.push(frame_type.to_u8())
+        out.push(flags.to_u8())
+        h2_put_u32(mut out, stream_id)
+        for b in payload { out.push(b) }
+        .Ok(out)
+    }
+}
+
+/// Decode one frame from the front of `data`, refusing a declared
+/// payload above `max_payload` before waiting for (or buffering) the
+/// payload itself. Returns (frame, bytes_consumed). The reserved bit
+/// of the stream identifier is masked, as RFC 9113 requires receivers
+/// to ignore it. .Err here means the stream is malformed; a short
+/// buffer is also .Err -- H2Connection.receive is the incremental
+/// entry point that waits for more bytes.
+pub fn decode_h2_frame(data: [u8], max_payload: u64)
+        -> Result<(H2Frame, u64), str> {
+    if data.len() < 9 {
+        .Err("http2 frame header is truncated (${data.len()} of 9 bytes)")
+    } else {
+        let n = (data[0].to_u64() << 16) | (data[1].to_u64() << 8)
+            | data[2].to_u64()
+        if n > max_payload {
+            .Err("http2 frame payload of ${n} bytes exceeds the limit of ${max_payload} bytes")
+        } else if data.len() < 9 + n {
+            .Err("http2 frame payload is truncated (${data.len() - 9} of ${n} bytes)")
+        } else {
+            let frame = H2Frame {
+                frame_type: data[3].to_u64(),
+                flags: data[4].to_u64(),
+                stream_id: h2_get_u32(data, 5) & H2_MAX_STREAM_ID,
+                payload: h2_copy(data, 9, 9 + n),
+            }
+            .Ok((frame, 9 + n))
+        }
+    }
+}
+
+// ---------- SETTINGS / PING / GOAWAY / RST_STREAM / WINDOW_UPDATE ----------
+
+pub fn encode_h2_settings_frame(settings: Vec<(u64, u64)>)
+        -> Result<Vec<u8>, str> {
+    let payload = Vec.new<u8>()
+    let bad = loop (i: u64 = 0) {
+        if i >= settings.len() {
+            break false
+        } else if settings[i].0 > 65535 || settings[i].1 > 4294967295 {
+            break true
+        } else {
+            payload.push(((settings[i].0 >> 8) & 255).to_u8())
+            payload.push((settings[i].0 & 255).to_u8())
+            h2_put_u32(mut payload, settings[i].1)
+            continue(i + 1)
+        }
+    }
+    if bad {
+        .Err("http2 setting id must fit in 16 bits and value in 32 bits")
+    } else {
+        encode_h2_frame_checked(H2_FRAME_SETTINGS, 0, 0, payload)
+    }
+}
+
+pub fn encode_h2_settings_ack() -> Vec<u8> {
+    match encode_h2_frame_checked(H2_FRAME_SETTINGS, H2_FLAG_ACK, 0,
+            Vec.new<u8>()) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<u8>(),
+    }
+}
+
+/// Parse a SETTINGS payload into (id, value) pairs in wire order.
+/// Value-range validation lives in H2Connection, which knows which
+/// settings it advertised; this is the framing check (whole 6-byte
+/// entries only).
+pub fn decode_h2_settings_payload(payload: [u8])
+        -> Result<Vec<(u64, u64)>, str> {
+    if payload.len() % 6 != 0 {
+        .Err("http2 SETTINGS payload of ${payload.len()} bytes is not a whole number of 6-byte entries")
+    } else {
+        let out = Vec.new<(u64, u64)>()
+        loop (i: u64 = 0) {
+            if i >= payload.len() {
+                break .Ok(out)
+            } else {
+                let id = (payload[i].to_u64() << 8)
+                    | payload[i + 1].to_u64()
+                out.push((id, h2_get_u32(payload, i + 2)))
+                continue(i + 6)
+            }
+        }
+    }
+}
+
+pub fn encode_h2_ping_frame(ack: bool, opaque: [u8])
+        -> Result<Vec<u8>, str> {
+    if opaque.len() != 8 {
+        .Err("http2 PING payload must be exactly 8 bytes, got ${opaque.len()}")
+    } else {
+        encode_h2_frame_checked(H2_FRAME_PING,
+            if ack { H2_FLAG_ACK } else { 0 }, 0, opaque)
+    }
+}
+
+pub fn encode_h2_goaway_frame(last_stream_id: u64, error_code: u64,
+        debug: [u8]) -> Result<Vec<u8>, str> {
+    if last_stream_id > H2_MAX_STREAM_ID || error_code > 4294967295 {
+        .Err("http2 GOAWAY last-stream-id must fit in 31 bits and error code in 32 bits")
+    } else {
+        let payload = Vec.with_capacity<u8>(8 + debug.len())
+        h2_put_u32(mut payload, last_stream_id)
+        h2_put_u32(mut payload, error_code)
+        for b in debug { payload.push(b) }
+        encode_h2_frame_checked(H2_FRAME_GOAWAY, 0, 0, payload)
+    }
+}
+
+/// (last_stream_id, error_code, debug_bytes). Debug bytes are opaque
+/// and returned raw; echoing them into a log unescaped is the
+/// caller's log-injection bug to avoid.
+pub fn decode_h2_goaway_payload(payload: [u8])
+        -> Result<(u64, u64, Vec<u8>), str> {
+    if payload.len() < 8 {
+        .Err("http2 GOAWAY payload of ${payload.len()} bytes is shorter than 8")
+    } else {
+        .Ok((h2_get_u32(payload, 0) & H2_MAX_STREAM_ID,
+            h2_get_u32(payload, 4),
+            h2_copy(payload, 8, payload.len())))
+    }
+}
+
+pub fn encode_h2_rst_stream_frame(stream_id: u64, error_code: u64)
+        -> Result<Vec<u8>, str> {
+    if stream_id == 0 {
+        .Err("http2 RST_STREAM must name a stream, not the connection")
+    } else if error_code > 4294967295 {
+        .Err("http2 RST_STREAM error code must fit in 32 bits")
+    } else {
+        let payload = Vec.new<u8>()
+        h2_put_u32(mut payload, error_code)
+        encode_h2_frame_checked(H2_FRAME_RST_STREAM, 0, stream_id, payload)
+    }
+}
+
+pub fn encode_h2_window_update_frame(stream_id: u64, increment: u64)
+        -> Result<Vec<u8>, str> {
+    if increment == 0 || increment > MAX_FLOW_CONTROL_WINDOW {
+        .Err("http2 WINDOW_UPDATE increment must be in 1..=2147483647, got ${increment}")
+    } else {
+        let payload = Vec.new<u8>()
+        h2_put_u32(mut payload, increment)
+        encode_h2_frame_checked(H2_FRAME_WINDOW_UPDATE, 0, stream_id,
+            payload)
+    }
+}
+
+// ---------- HPACK (RFC 7541) ----------
+
+// Static table, Appendix A. Index 1 is the first entry.
+fn h2_static_entry(index: u64) -> (str, str) {
+    match index {
+        1 => (":authority", ""),
+        2 => (":method", "GET"),
+        3 => (":method", "POST"),
+        4 => (":path", "/"),
+        5 => (":path", "/index.html"),
+        6 => (":scheme", "http"),
+        7 => (":scheme", "https"),
+        8 => (":status", "200"),
+        9 => (":status", "204"),
+        10 => (":status", "206"),
+        11 => (":status", "304"),
+        12 => (":status", "400"),
+        13 => (":status", "404"),
+        14 => (":status", "500"),
+        15 => ("accept-charset", ""),
+        16 => ("accept-encoding", "gzip, deflate"),
+        17 => ("accept-language", ""),
+        18 => ("accept-ranges", ""),
+        19 => ("accept", ""),
+        20 => ("access-control-allow-origin", ""),
+        21 => ("age", ""),
+        22 => ("allow", ""),
+        23 => ("authorization", ""),
+        24 => ("cache-control", ""),
+        25 => ("content-disposition", ""),
+        26 => ("content-encoding", ""),
+        27 => ("content-language", ""),
+        28 => ("content-length", ""),
+        29 => ("content-location", ""),
+        30 => ("content-range", ""),
+        31 => ("content-type", ""),
+        32 => ("cookie", ""),
+        33 => ("date", ""),
+        34 => ("etag", ""),
+        35 => ("expect", ""),
+        36 => ("expires", ""),
+        37 => ("from", ""),
+        38 => ("host", ""),
+        39 => ("if-match", ""),
+        40 => ("if-modified-since", ""),
+        41 => ("if-none-match", ""),
+        42 => ("if-range", ""),
+        43 => ("if-unmodified-since", ""),
+        44 => ("last-modified", ""),
+        45 => ("link", ""),
+        46 => ("location", ""),
+        47 => ("max-forwards", ""),
+        48 => ("proxy-authenticate", ""),
+        49 => ("proxy-authorization", ""),
+        50 => ("range", ""),
+        51 => ("referer", ""),
+        52 => ("refresh", ""),
+        53 => ("retry-after", ""),
+        54 => ("server", ""),
+        55 => ("set-cookie", ""),
+        56 => ("strict-transport-security", ""),
+        57 => ("transfer-encoding", ""),
+        58 => ("user-agent", ""),
+        59 => ("vary", ""),
+        60 => ("via", ""),
+        61 => ("www-authenticate", ""),
+        _ => ("", ""),
+    }
+}
+
+fn h2_entry_size(name: str, value: str) -> u64 {
+    name.len() + value.len() + 32
+}
+
+// Huffman code table, RFC 7541 Appendix B: symbol -> (code, bits).
+// Symbol 256 is EOS; it may pad a string but must never appear in one.
+fn h2_huff_code(sym: u64) -> (u64, u64) {
+    match sym {
+        0 => (8184, 13),
+        1 => (8388568, 23),
+        2 => (268435426, 28),
+        3 => (268435427, 28),
+        4 => (268435428, 28),
+        5 => (268435429, 28),
+        6 => (268435430, 28),
+        7 => (268435431, 28),
+        8 => (268435432, 28),
+        9 => (16777194, 24),
+        10 => (1073741820, 30),
+        11 => (268435433, 28),
+        12 => (268435434, 28),
+        13 => (1073741821, 30),
+        14 => (268435435, 28),
+        15 => (268435436, 28),
+        16 => (268435437, 28),
+        17 => (268435438, 28),
+        18 => (268435439, 28),
+        19 => (268435440, 28),
+        20 => (268435441, 28),
+        21 => (268435442, 28),
+        22 => (1073741822, 30),
+        23 => (268435443, 28),
+        24 => (268435444, 28),
+        25 => (268435445, 28),
+        26 => (268435446, 28),
+        27 => (268435447, 28),
+        28 => (268435448, 28),
+        29 => (268435449, 28),
+        30 => (268435450, 28),
+        31 => (268435451, 28),
+        32 => (20, 6),
+        33 => (1016, 10),
+        34 => (1017, 10),
+        35 => (4090, 12),
+        36 => (8185, 13),
+        37 => (21, 6),
+        38 => (248, 8),
+        39 => (2042, 11),
+        40 => (1018, 10),
+        41 => (1019, 10),
+        42 => (249, 8),
+        43 => (2043, 11),
+        44 => (250, 8),
+        45 => (22, 6),
+        46 => (23, 6),
+        47 => (24, 6),
+        48 => (0, 5),
+        49 => (1, 5),
+        50 => (2, 5),
+        51 => (25, 6),
+        52 => (26, 6),
+        53 => (27, 6),
+        54 => (28, 6),
+        55 => (29, 6),
+        56 => (30, 6),
+        57 => (31, 6),
+        58 => (92, 7),
+        59 => (251, 8),
+        60 => (32764, 15),
+        61 => (32, 6),
+        62 => (4091, 12),
+        63 => (1020, 10),
+        64 => (8186, 13),
+        65 => (33, 6),
+        66 => (93, 7),
+        67 => (94, 7),
+        68 => (95, 7),
+        69 => (96, 7),
+        70 => (97, 7),
+        71 => (98, 7),
+        72 => (99, 7),
+        73 => (100, 7),
+        74 => (101, 7),
+        75 => (102, 7),
+        76 => (103, 7),
+        77 => (104, 7),
+        78 => (105, 7),
+        79 => (106, 7),
+        80 => (107, 7),
+        81 => (108, 7),
+        82 => (109, 7),
+        83 => (110, 7),
+        84 => (111, 7),
+        85 => (112, 7),
+        86 => (113, 7),
+        87 => (114, 7),
+        88 => (252, 8),
+        89 => (115, 7),
+        90 => (253, 8),
+        91 => (8187, 13),
+        92 => (524272, 19),
+        93 => (8188, 13),
+        94 => (16380, 14),
+        95 => (34, 6),
+        96 => (32765, 15),
+        97 => (3, 5),
+        98 => (35, 6),
+        99 => (4, 5),
+        100 => (36, 6),
+        101 => (5, 5),
+        102 => (37, 6),
+        103 => (38, 6),
+        104 => (39, 6),
+        105 => (6, 5),
+        106 => (116, 7),
+        107 => (117, 7),
+        108 => (40, 6),
+        109 => (41, 6),
+        110 => (42, 6),
+        111 => (7, 5),
+        112 => (43, 6),
+        113 => (118, 7),
+        114 => (44, 6),
+        115 => (8, 5),
+        116 => (9, 5),
+        117 => (45, 6),
+        118 => (119, 7),
+        119 => (120, 7),
+        120 => (121, 7),
+        121 => (122, 7),
+        122 => (123, 7),
+        123 => (32766, 15),
+        124 => (2044, 11),
+        125 => (16381, 14),
+        126 => (8189, 13),
+        127 => (268435452, 28),
+        128 => (1048550, 20),
+        129 => (4194258, 22),
+        130 => (1048551, 20),
+        131 => (1048552, 20),
+        132 => (4194259, 22),
+        133 => (4194260, 22),
+        134 => (4194261, 22),
+        135 => (8388569, 23),
+        136 => (4194262, 22),
+        137 => (8388570, 23),
+        138 => (8388571, 23),
+        139 => (8388572, 23),
+        140 => (8388573, 23),
+        141 => (8388574, 23),
+        142 => (16777195, 24),
+        143 => (8388575, 23),
+        144 => (16777196, 24),
+        145 => (16777197, 24),
+        146 => (4194263, 22),
+        147 => (8388576, 23),
+        148 => (16777198, 24),
+        149 => (8388577, 23),
+        150 => (8388578, 23),
+        151 => (8388579, 23),
+        152 => (8388580, 23),
+        153 => (2097116, 21),
+        154 => (4194264, 22),
+        155 => (8388581, 23),
+        156 => (4194265, 22),
+        157 => (8388582, 23),
+        158 => (8388583, 23),
+        159 => (16777199, 24),
+        160 => (4194266, 22),
+        161 => (2097117, 21),
+        162 => (1048553, 20),
+        163 => (4194267, 22),
+        164 => (4194268, 22),
+        165 => (8388584, 23),
+        166 => (8388585, 23),
+        167 => (2097118, 21),
+        168 => (8388586, 23),
+        169 => (4194269, 22),
+        170 => (4194270, 22),
+        171 => (16777200, 24),
+        172 => (2097119, 21),
+        173 => (4194271, 22),
+        174 => (8388587, 23),
+        175 => (8388588, 23),
+        176 => (2097120, 21),
+        177 => (2097121, 21),
+        178 => (4194272, 22),
+        179 => (2097122, 21),
+        180 => (8388589, 23),
+        181 => (4194273, 22),
+        182 => (8388590, 23),
+        183 => (8388591, 23),
+        184 => (1048554, 20),
+        185 => (4194274, 22),
+        186 => (4194275, 22),
+        187 => (4194276, 22),
+        188 => (8388592, 23),
+        189 => (4194277, 22),
+        190 => (4194278, 22),
+        191 => (8388593, 23),
+        192 => (67108832, 26),
+        193 => (67108833, 26),
+        194 => (1048555, 20),
+        195 => (524273, 19),
+        196 => (4194279, 22),
+        197 => (8388594, 23),
+        198 => (4194280, 22),
+        199 => (33554412, 25),
+        200 => (67108834, 26),
+        201 => (67108835, 26),
+        202 => (67108836, 26),
+        203 => (134217694, 27),
+        204 => (134217695, 27),
+        205 => (67108837, 26),
+        206 => (16777201, 24),
+        207 => (33554413, 25),
+        208 => (524274, 19),
+        209 => (2097123, 21),
+        210 => (67108838, 26),
+        211 => (134217696, 27),
+        212 => (134217697, 27),
+        213 => (67108839, 26),
+        214 => (134217698, 27),
+        215 => (16777202, 24),
+        216 => (2097124, 21),
+        217 => (2097125, 21),
+        218 => (67108840, 26),
+        219 => (67108841, 26),
+        220 => (268435453, 28),
+        221 => (134217699, 27),
+        222 => (134217700, 27),
+        223 => (134217701, 27),
+        224 => (1048556, 20),
+        225 => (16777203, 24),
+        226 => (1048557, 20),
+        227 => (2097126, 21),
+        228 => (4194281, 22),
+        229 => (2097127, 21),
+        230 => (2097128, 21),
+        231 => (8388595, 23),
+        232 => (4194282, 22),
+        233 => (4194283, 22),
+        234 => (33554414, 25),
+        235 => (33554415, 25),
+        236 => (16777204, 24),
+        237 => (16777205, 24),
+        238 => (67108842, 26),
+        239 => (8388596, 23),
+        240 => (67108843, 26),
+        241 => (134217702, 27),
+        242 => (67108844, 26),
+        243 => (67108845, 26),
+        244 => (134217703, 27),
+        245 => (134217704, 27),
+        246 => (134217705, 27),
+        247 => (134217706, 27),
+        248 => (134217707, 27),
+        249 => (268435454, 28),
+        250 => (134217708, 27),
+        251 => (134217709, 27),
+        252 => (134217710, 27),
+        253 => (134217711, 27),
+        254 => (134217712, 27),
+        255 => (67108846, 26),
+        256 => (1073741823, 30),
+        _ => (0, 0),
+    }
+}
+
+// Huffman-encode one string's bytes (no length prefix). Padding is
+// the EOS prefix of all-ones bits, per RFC 7541 section 5.2.
+fn h2_huff_encode(data: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    loop (i: u64 = 0, cur: u64 = 0, nbits: u64 = 0) {
+        if i >= data.len() {
+            if nbits > 0 {
+                let pad = 8 - nbits
+                out.push(((cur << pad) | ((1 << pad) - 1)).to_u8())
+            }
+            break out
+        } else {
+            let (code, len) = h2_huff_code(data[i].to_u64())
+            let merged = (cur << len) | code
+            let total = nbits + len
+            // Flush whole bytes from the top of the accumulator.
+            let flushed = loop (acc: u64 = merged, left: u64 = total) {
+                if left < 8 {
+                    break (acc, left)
+                } else {
+                    out.push(((acc >> (left - 8)) & 255).to_u8())
+                    continue(acc & ((1 << (left - 8)) - 1), left - 8)
+                }
+            }
+            continue(i + 1, flushed.0, flushed.1)
+        }
+    }
+}
+
+// Huffman-decode. Fail-closed: EOS inside the string, padding that
+// is not an all-ones EOS prefix shorter than 8 bits, and a truncated
+// final symbol are all errors -- a lenient decoder here is a parser
+// differential against every other HPACK implementation.
+fn h2_huff_decode(data: [u8], max_bytes: u64) -> Result<Vec<u8>, str> {
+    let out = Vec.new<u8>()
+    let total_bits = data.len() * 8
+    loop (bit: u64 = 0, cur: u64 = 0, nbits: u64 = 0) {
+        if bit >= total_bits {
+            if nbits == 0 {
+                break .Ok(out)
+            } else if nbits >= 8 || cur != (1 << nbits) - 1 {
+                break .Err("hpack huffman padding is not an EOS prefix")
+            } else {
+                break .Ok(out)
+            }
+        } else {
+            let b = (data[bit / 8].to_u64() >> (7 - (bit % 8))) & 1
+            let next_cur = (cur << 1) | b
+            let next_n = nbits + 1
+            if next_n > 30 {
+                break .Err("hpack huffman code exceeds 30 bits")
+            } else {
+                // Symbol lookup: only lengths that exist can match,
+                // and the table is prefix-free, so the first exact
+                // (code, length) hit is the symbol.
+                let sym = if next_n < 5 {
+                    257
+                } else {
+                    loop (s: u64 = 0) {
+                        if s > 256 {
+                            break 257
+                        } else {
+                            let (code, len) = h2_huff_code(s)
+                            if len == next_n && code == next_cur {
+                                break s
+                            } else {
+                                continue(s + 1)
+                            }
+                        }
+                    }
+                }
+                if sym == 256 {
+                    break .Err("hpack huffman EOS symbol inside a string")
+                } else if sym < 256 {
+                    if out.len() >= max_bytes {
+                        break .Err("hpack string exceeds the limit of ${max_bytes} bytes")
+                    } else {
+                        out.push(sym.to_u8())
+                        continue(bit + 1, 0, 0)
+                    }
+                } else {
+                    continue(bit + 1, next_cur, next_n)
+                }
+            }
+        }
+    }
+}
+
+// HPACK integer with an N-bit prefix (RFC 7541 section 5.1). The
+// continuation is capped: a value that needs more than 5 continuation
+// bytes or exceeds 32 bits is refused, never wrapped.
+fn h2_hpack_int(data: [u8], pos: u64, prefix_bits: u64)
+        -> Result<(u64, u64), str> {
+    if pos >= data.len() {
+        .Err("hpack integer is truncated")
+    } else {
+        let mask = (1 << prefix_bits) - 1
+        let first = data[pos].to_u64() & mask
+        if first < mask {
+            .Ok((first, pos + 1))
+        } else {
+            loop (i: u64 = pos + 1, shift: u64 = 0, acc: u64 = mask) {
+                if i >= data.len() {
+                    break .Err("hpack integer continuation is truncated")
+                } else if shift > 28 {
+                    break .Err("hpack integer exceeds 32 bits")
+                } else {
+                    let b = data[i].to_u64()
+                    let next = acc + ((b & 127) << shift)
+                    if next > 4294967295 {
+                        break .Err("hpack integer exceeds 32 bits")
+                    } else if b & 128 == 0 {
+                        break .Ok((next, i + 1))
+                    } else {
+                        continue(i + 1, shift + 7, next)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn h2_hpack_put_int(mut out: Vec<u8>, prefix_bits: u64,
+        prefix_value: u64, value: u64) {
+    let mask = (1 << prefix_bits) - 1
+    if value < mask {
+        out.push((prefix_value | value).to_u8())
+    } else {
+        out.push((prefix_value | mask).to_u8())
+        loop (rest: u64 = value - mask) {
+            if rest < 128 {
+                out.push(rest.to_u8())
+                break
+            } else {
+                out.push(((rest % 128) + 128).to_u8())
+                continue(rest / 128)
+            }
+        }
+    }
+}
+
+// One HPACK string literal at `pos`: 7-bit length, H bit. Decoded
+// bytes must be valid UTF-8; header fields in this package are str,
+// and invalid bytes are refused instead of being emptied or lossy-
+// converted (two readers must never see two different headers).
+fn h2_hpack_string(data: [u8], pos: u64, max_bytes: u64)
+        -> Result<(str, u64), str> {
+    match h2_hpack_int(data, pos, 7) {
+        .Err(m) => .Err(m),
+        .Ok((n, start)) => {
+            let huffman = data[pos] & 128 != 0
+            if n > data.len() || start > data.len() - n {
+                .Err("hpack string of ${n} bytes runs past the header block")
+            } else if !huffman && n > max_bytes {
+                .Err("hpack string exceeds the limit of ${max_bytes} bytes")
+            } else {
+                let raw = h2_copy(data, start, start + n)
+                let bytes: Result<Vec<u8>, str> = if huffman {
+                    h2_huff_decode(raw, max_bytes)
+                } else {
+                    .Ok(raw)
+                }
+                match bytes {
+                    .Err(m) => .Err(m),
+                    .Ok(v) => {
+                        try { .Ok((std.text.from_utf8(v)?, start + n)) }
+                            catch { std.Malformed { .. } =>
+                                .Err("hpack header string is not valid UTF-8") }
+                    },
+                }
+            }
+        },
+    }
+}
+
+fn h2_hpack_put_string(mut out: Vec<u8>, s: str) {
+    // Huffman when it is strictly shorter, raw otherwise; both are
+    // legal and every conforming decoder reads either.
+    let raw = Vec.new<u8>()
+    for i in 0..s.len() { raw.push(s.byte(i)) }
+    let coded = h2_huff_encode(raw)
+    if coded.len() < raw.len() {
+        h2_hpack_put_int(mut out, 7, 128, coded.len())
+        for b in coded { out.push(b) }
+    } else {
+        h2_hpack_put_int(mut out, 7, 0, raw.len())
+        for b in raw { out.push(b) }
+    }
+}
+
+// Header field name validity on the wire: lowercase token, or a
+// pseudo-header (leading ':' + lowercase token). Uppercase names are
+// malformed in HTTP/2, not normalised -- normalising would let two
+// hops disagree about which field was sent.
+fn h2_valid_header_name(name: str) -> bool {
+    if name.is_empty() || name.len() > H2_MAX_HEADER_NAME_BYTES {
+        false
+    } else {
+        let start = if name.byte(0) == 58 { 1 } else { 0 }
+        if start >= name.len() {
+            false
+        } else {
+            loop (i: u64 = start) {
+                if i >= name.len() {
+                    break true
+                } else {
+                    let b = name.byte(i)
+                    let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+                        || b == 33 || b == 35 || b == 36 || b == 37
+                        || b == 38 || b == 39 || b == 42 || b == 43
+                        || b == 45 || b == 46 || b == 94 || b == 95
+                        || b == 96 || b == 124 || b == 126
+                    if ok { continue(i + 1) } else { break false }
+                }
+            }
+        }
+    }
+}
+
+fn h2_valid_header_value(value: str) -> bool {
+    if value.len() > H2_MAX_HEADER_VALUE_BYTES {
+        false
+    } else {
+        loop (i: u64 = 0) {
+            if i >= value.len() {
+                break true
+            } else {
+                let b = value.byte(i)
+                // NUL/CR/LF are smuggling bytes; other controls and
+                // DEL have no business in a header value either.
+                // Tab and bytes >= 0x80 (UTF-8 already checked) pass.
+                if b == 9 || (b >= 32 && b != 127) {
+                    continue(i + 1)
+                } else {
+                    break false
+                }
+            }
+        }
+    }
+}
+
+// Dynamic table shared shape for encoder and decoder. Entries are
+// stored oldest-first; index 62 is the newest entry (the tail).
+fn h2_table_lookup(table: Vec<(str, str)>, index: u64)
+        -> Result<(str, str), str> {
+    if index == 0 {
+        .Err("hpack index 0 is not a header field")
+    } else if index <= 61 {
+        .Ok(h2_static_entry(index))
+    } else if index - 62 < table.len() {
+        let e = table[table.len() - 1 - (index - 62)]
+        .Ok((e.0.clone(), e.1.clone()))
+    } else {
+        .Err("hpack index ${index} is past the dynamic table (${table.len()} entries)")
+    }
+}
+
+fn h2_table_size(table: Vec<(str, str)>) -> u64 {
+    loop (i: u64 = 0, total: u64 = 0) {
+        if i >= table.len() {
+            break total
+        } else {
+            continue(i + 1,
+                total + h2_entry_size(table[i].0, table[i].1))
+        }
+    }
+}
+
+// Evict oldest entries until the table fits `max_size`, then append
+// (name, value) as newest if it fits at all. An entry larger than
+// the whole table evicts everything and is itself not stored
+// (RFC 7541 section 4.4). Returns the new table.
+fn h2_table_insert(table: Vec<(str, str)>, max_size: u64,
+        name: str, value: str) -> Vec<(str, str)> {
+    let entry = h2_entry_size(name, value)
+    let kept = Vec.new<(str, str)>()
+    // Find the oldest index that survives: walk from the tail
+    // accumulating size until the new entry would no longer fit.
+    let first_kept = loop (i: u64 = table.len(), used: u64 = entry) {
+        if i == 0 {
+            break 0
+        } else {
+            let e = table[i - 1]
+            let size = h2_entry_size(e.0, e.1)
+            if used + size > max_size {
+                break i
+            } else {
+                continue(i - 1, used + size)
+            }
+        }
+    }
+    loop (i: u64 = first_kept) {
+        if i >= table.len() {
+            break
+        } else {
+            kept.push((table[i].0.clone(), table[i].1.clone()))
+            continue(i + 1)
+        }
+    }
+    if entry <= max_size {
+        kept.push((name.clone(), value.clone()))
+    }
+    kept
+}
+
+fn h2_table_evict_to(table: Vec<(str, str)>, max_size: u64)
+        -> Vec<(str, str)> {
+    let kept = Vec.new<(str, str)>()
+    let first_kept = loop (i: u64 = table.len(), used: u64 = 0) {
+        if i == 0 {
+            break 0
+        } else {
+            let e = table[i - 1]
+            let size = h2_entry_size(e.0, e.1)
+            if used + size > max_size {
+                break i
+            } else {
+                continue(i - 1, used + size)
+            }
+        }
+    }
+    loop (i: u64 = first_kept) {
+        if i >= table.len() {
+            break kept
+        } else {
+            kept.push((table[i].0.clone(), table[i].1.clone()))
+            continue(i + 1)
+        }
+    }
+}
+
+pub linear struct HpackDecoder {
+    table: Vec<(str, str)>
+    max_table_size: u64
+    cur_table_size: u64
+    poisoned: bool
+}
+
+pub fn HpackDecoder.new() -> HpackDecoder {
+    HpackDecoder.with_table_size(H2_DEFAULT_HEADER_TABLE_SIZE)
+}
+
+/// Decoder whose dynamic table may grow to `max_table_size` -- the
+/// value this endpoint advertises as SETTINGS_HEADER_TABLE_SIZE. A
+/// peer size update above it is a compression error.
+pub fn HpackDecoder.with_table_size(max_table_size: u64) -> HpackDecoder {
+    HpackDecoder { table: Vec.new<(str, str)>(),
+        max_table_size: max_table_size, cur_table_size: max_table_size,
+        poisoned: false }
+}
+
+pub fn HpackDecoder.close(move d: HpackDecoder) {
+    let HpackDecoder { .. } = move d
+}
+
+pub fn HpackDecoder.table_entries(d: HpackDecoder) -> u64 {
+    d.table.len()
+}
+
+pub fn HpackDecoder.table_bytes(d: HpackDecoder) -> u64 {
+    h2_table_size(d.table)
+}
+
+/// Decode one complete header block. Any malformed representation
+/// poisons the decoder: HPACK state after an error is undefined, and
+/// continuing would desynchronise the dynamic table from the peer's.
+pub fn HpackDecoder.decode(mut d: HpackDecoder, block: [u8])
+        -> Result<Vec<(str, str)>, str> {
+    if d.poisoned {
+        .Err("hpack decoder is poisoned by an earlier malformed block; the connection cannot resync")
+    } else if block.len() > H2_MAX_HEADER_BLOCK_BYTES {
+        d.poisoned = true
+        .Err("hpack header block of ${block.len()} bytes exceeds the limit of ${H2_MAX_HEADER_BLOCK_BYTES} bytes; decoder poisoned")
+    } else {
+        let fields = Vec.new<(str, str)>()
+        let result: Result<Vec<(str, str)>, str> = loop (pos: u64 = 0, seen_field: bool = false) {
+            if pos >= block.len() {
+                break .Ok(fields)
+            } else if fields.len() >= H2_MAX_HEADER_FIELDS {
+                break .Err("hpack header block has more than ${H2_MAX_HEADER_FIELDS} fields")
+            } else {
+                let b = block[pos].to_u64()
+                if b & 128 != 0 {
+                    // Indexed header field.
+                    match h2_hpack_int(block, pos, 7) {
+                        .Err(m) => break .Err(m),
+                        .Ok((index, next)) => {
+                            match h2_table_lookup(d.table, index) {
+                                .Err(m) => break .Err(m),
+                                .Ok((name, value)) => {
+                                    fields.push((name, value))
+                                    continue(next, true)
+                                },
+                            }
+                        },
+                    }
+                } else if b & 64 != 0 {
+                    // Literal with incremental indexing.
+                    match h2_hpack_int(block, pos, 6) {
+                        .Err(m) => break .Err(m),
+                        .Ok((index, after_index)) => {
+                            let named: Result<(str, u64), str> = if index == 0 {
+                                h2_hpack_string(block, after_index,
+                                    H2_MAX_HEADER_NAME_BYTES)
+                            } else {
+                                match h2_table_lookup(d.table, index) {
+                                    .Err(m) => .Err(m),
+                                    .Ok((name, _)) =>
+                                        .Ok((name, after_index)),
+                                }
+                            }
+                            match named {
+                                .Err(m) => break .Err(m),
+                                .Ok((name, after_name)) => {
+                                    match h2_hpack_string(block,
+                                            after_name,
+                                            H2_MAX_HEADER_VALUE_BYTES) {
+                                        .Err(m) => break .Err(m),
+                                        .Ok((value, next)) => {
+                                            d.table = h2_table_insert(
+                                                d.table, d.cur_table_size,
+                                                name, value)
+                                            fields.push((name.clone(),
+                                                value.clone()))
+                                            continue(next, true)
+                                        },
+                                    }
+                                },
+                            }
+                        },
+                    }
+                } else if b & 32 != 0 {
+                    // Dynamic table size update: only at the start
+                    // of a block, never above the advertised limit.
+                    if seen_field {
+                        break .Err("hpack dynamic table size update after header fields")
+                    } else {
+                        match h2_hpack_int(block, pos, 5) {
+                            .Err(m) => break .Err(m),
+                            .Ok((size, next)) => {
+                                if size > d.max_table_size {
+                                    break .Err("hpack dynamic table size ${size} exceeds the advertised limit of ${d.max_table_size}")
+                                } else {
+                                    d.cur_table_size = size
+                                    d.table = h2_table_evict_to(d.table,
+                                        size)
+                                    continue(next, false)
+                                }
+                            },
+                        }
+                    }
+                } else {
+                    // Literal without indexing (0000) or never
+                    // indexed (0001); both decode the same and
+                    // neither touches the table.
+                    match h2_hpack_int(block, pos, 4) {
+                        .Err(m) => break .Err(m),
+                        .Ok((index, after_index)) => {
+                            let named: Result<(str, u64), str> = if index == 0 {
+                                h2_hpack_string(block, after_index,
+                                    H2_MAX_HEADER_NAME_BYTES)
+                            } else {
+                                match h2_table_lookup(d.table, index) {
+                                    .Err(m) => .Err(m),
+                                    .Ok((name, _)) =>
+                                        .Ok((name, after_index)),
+                                }
+                            }
+                            match named {
+                                .Err(m) => break .Err(m),
+                                .Ok((name, after_name)) => {
+                                    match h2_hpack_string(block,
+                                            after_name,
+                                            H2_MAX_HEADER_VALUE_BYTES) {
+                                        .Err(m) => break .Err(m),
+                                        .Ok((value, next)) => {
+                                            fields.push((name, value))
+                                            continue(next, true)
+                                        },
+                                    }
+                                },
+                            }
+                        },
+                    }
+                }
+            }
+        }
+        match result {
+            .Ok(v) => .Ok(v),
+            .Err(m) => {
+                d.poisoned = true
+                .Err("${m}; decoder poisoned")
+            },
+        }
+    }
+}
+
+pub linear struct HpackEncoder {
+    table: Vec<(str, str)>
+    max_table_size: u64
+    pending_size_update: bool
+}
+
+pub fn HpackEncoder.new() -> HpackEncoder {
+    HpackEncoder { table: Vec.new<(str, str)>(),
+        max_table_size: H2_DEFAULT_HEADER_TABLE_SIZE,
+        pending_size_update: false }
+}
+
+pub fn HpackEncoder.close(move e: HpackEncoder) {
+    let HpackEncoder { .. } = move e
+}
+
+pub fn HpackEncoder.table_entries(e: HpackEncoder) -> u64 {
+    e.table.len()
+}
+
+/// The peer lowered (or raised) SETTINGS_HEADER_TABLE_SIZE. The new
+/// limit is announced with a dynamic table size update at the start
+/// of the next encoded block, and the table is evicted to fit now so
+/// encoder and decoder state stay identical.
+pub fn HpackEncoder.set_max_table_size(mut e: HpackEncoder,
+        max_table_size: u64) {
+    // Using less than the peer allows is always legal; cap our own
+    // table so a peer advertising gigabytes cannot make us buffer it.
+    let capped = if max_table_size > 65536 { 65536 } else { max_table_size }
+    if capped != e.max_table_size {
+        e.max_table_size = capped
+        e.table = h2_table_evict_to(e.table, capped)
+        e.pending_size_update = true
+    }
+}
+
+fn h2_find_exact(table: Vec<(str, str)>, name: str, value: str) -> u64 {
+    // Static first, then dynamic newest-first. 0 means not found.
+    let in_static = loop (i: u64 = 1) {
+        if i > 61 {
+            break 0
+        } else {
+            let e = h2_static_entry(i)
+            if e.0 == name && e.1 == value {
+                break i
+            } else {
+                continue(i + 1)
+            }
+        }
+    }
+    if in_static != 0 {
+        in_static
+    } else {
+        loop (j: u64 = 0) {
+            if j >= table.len() {
+                break 0
+            } else {
+                let e = table[table.len() - 1 - j]
+                if e.0 == name && e.1 == value {
+                    break 62 + j
+                } else {
+                    continue(j + 1)
+                }
+            }
+        }
+    }
+}
+
+fn h2_find_name(table: Vec<(str, str)>, name: str) -> u64 {
+    let in_static = loop (i: u64 = 1) {
+        if i > 61 {
+            break 0
+        } else if h2_static_entry(i).0 == name {
+            break i
+        } else {
+            continue(i + 1)
+        }
+    }
+    if in_static != 0 {
+        in_static
+    } else {
+        loop (j: u64 = 0) {
+            if j >= table.len() {
+                break 0
+            } else if table[table.len() - 1 - j].0 == name {
+                break 62 + j
+            } else {
+                continue(j + 1)
+            }
+        }
+    }
+}
+
+/// Encode one header block. Exact table matches go out indexed;
+/// sensitive fields (authorization, cookie, and the metadata keys
+/// this package already treats as sensitive) go out never-indexed so
+/// they cannot be probed through the dynamic table; everything else
+/// is literal with incremental indexing, mirroring the decoder's
+/// table exactly.
+pub fn HpackEncoder.encode(mut e: HpackEncoder,
+        fields: Vec<(str, str)>) -> Result<Vec<u8>, str> {
+    if fields.len() > H2_MAX_HEADER_FIELDS {
+        .Err("hpack header block has more than ${H2_MAX_HEADER_FIELDS} fields")
+    } else {
+        let out = Vec.new<u8>()
+        if e.pending_size_update {
+            h2_hpack_put_int(mut out, 5, 32, e.max_table_size)
+            e.pending_size_update = false
+        }
+        let bad = loop (i: u64 = 0) {
+            if i >= fields.len() {
+                break ""
+            } else {
+                let name = fields[i].0.clone()
+                let value = fields[i].1.clone()
+                if !h2_valid_header_name(name) {
+                    break "invalid http2 header name \"${error_echo(name)}\""
+                } else if !h2_valid_header_value(value) {
+                    break "invalid http2 header value for \"${error_echo(name)}\""
+                } else {
+                    let exact = h2_find_exact(e.table, name, value)
+                    if exact != 0 {
+                        h2_hpack_put_int(mut out, 7, 128, exact)
+                    } else if is_sensitive_metadata_key(name)
+                            || name == "cookie" {
+                        let name_index = h2_find_name(e.table, name)
+                        h2_hpack_put_int(mut out, 4, 16, name_index)
+                        if name_index == 0 {
+                            h2_hpack_put_string(mut out, name)
+                        }
+                        h2_hpack_put_string(mut out, value)
+                    } else {
+                        let name_index = h2_find_name(e.table, name)
+                        h2_hpack_put_int(mut out, 6, 64, name_index)
+                        if name_index == 0 {
+                            h2_hpack_put_string(mut out, name)
+                        }
+                        h2_hpack_put_string(mut out, value)
+                        e.table = h2_table_insert(e.table,
+                            e.max_table_size, name, value)
+                    }
+                    continue(i + 1)
+                }
+            }
+        }
+        if bad.is_empty() {
+            .Ok(out)
+        } else {
+            .Err(bad)
+        }
+    }
+}
+
+// ---------- header-list validation (RFC 9113 section 8) ----------
+
+// kind: 0 = request headers, 1 = response headers, 2 = trailers.
+fn h2_validate_header_list(fields: Vec<(str, str)>, kind: u64)
+        -> Result<(), str> {
+    if fields.len() > H2_MAX_HEADER_FIELDS {
+        .Err("http2 header list has more than ${H2_MAX_HEADER_FIELDS} fields")
+    } else {
+        let total = loop (i: u64 = 0, acc: u64 = 0) {
+            if i >= fields.len() {
+                break acc
+            } else {
+                continue(i + 1, acc
+                    + h2_entry_size(fields[i].0, fields[i].1))
+            }
+        }
+        if total > H2_MAX_HEADER_LIST_BYTES {
+            .Err("http2 header list of ${total} bytes exceeds the limit of ${H2_MAX_HEADER_LIST_BYTES} bytes")
+        } else {
+            loop (i: u64 = 0, seen_regular: bool = false,
+                    n_method: u64 = 0, n_scheme: u64 = 0,
+                    n_path: u64 = 0, n_authority: u64 = 0,
+                    n_status: u64 = 0) {
+                if i >= fields.len() {
+                    if kind == 0 && (n_method != 1 || n_scheme != 1
+                            || n_path != 1) {
+                        break .Err("http2 request must carry exactly one :method, :scheme, and :path")
+                    } else if kind == 1 && n_status != 1 {
+                        break .Err("http2 response must carry exactly one :status")
+                    } else {
+                        break .Ok(())
+                    }
+                } else {
+                    let name = fields[i].0.clone()
+                    let value = fields[i].1.clone()
+                    if !h2_valid_header_name(name) {
+                        break .Err("invalid http2 header name \"${error_echo(name)}\" (names must be lowercase tokens)")
+                    } else if !h2_valid_header_value(value) {
+                        break .Err("invalid http2 header value for \"${error_echo(name)}\"")
+                    } else if !value.is_empty()
+                            && (value.byte(0) == 32 || value.byte(0) == 9
+                                || value.byte(value.len() - 1) == 32
+                                || value.byte(value.len() - 1) == 9) {
+                        break .Err("http2 header value for \"${error_echo(name)}\" has leading/trailing whitespace")
+                    } else if name.starts_with(":") {
+                        if seen_regular {
+                            break .Err("http2 pseudo-header \"${error_echo(name)}\" after regular fields")
+                        } else if kind == 2 {
+                            break .Err("http2 trailers must not carry pseudo-header \"${error_echo(name)}\"")
+                        } else if name == ":method" {
+                            if kind != 0 || value.is_empty() {
+                                break .Err("http2 :method is request-only and must not be empty")
+                            } else {
+                                continue(i + 1, seen_regular, n_method + 1,
+                                    n_scheme, n_path, n_authority, n_status)
+                            }
+                        } else if name == ":scheme" {
+                            if kind != 0 || value.is_empty() {
+                                break .Err("http2 :scheme is request-only and must not be empty")
+                            } else {
+                                continue(i + 1, seen_regular, n_method,
+                                    n_scheme + 1, n_path, n_authority,
+                                    n_status)
+                            }
+                        } else if name == ":path" {
+                            if kind != 0 || value.is_empty() {
+                                break .Err("http2 :path is request-only and must not be empty")
+                            } else {
+                                continue(i + 1, seen_regular, n_method,
+                                    n_scheme, n_path + 1, n_authority,
+                                    n_status)
+                            }
+                        } else if name == ":authority" {
+                            if kind != 0 || value.is_empty()
+                                    || n_authority >= 1 {
+                                break .Err("http2 :authority is request-only, single, and must not be empty")
+                            } else {
+                                continue(i + 1, seen_regular, n_method,
+                                    n_scheme, n_path, n_authority + 1,
+                                    n_status)
+                            }
+                        } else if name == ":status" {
+                            let digits = value.len() == 3
+                                && value.byte(0) >= 49
+                                && value.byte(0) <= 53
+                                && value.byte(1) >= 48
+                                && value.byte(1) <= 57
+                                && value.byte(2) >= 48
+                                && value.byte(2) <= 57
+                            if kind != 1 || !digits {
+                                break .Err("http2 :status is response-only and must be a 3-digit code")
+                            } else {
+                                continue(i + 1, seen_regular, n_method,
+                                    n_scheme, n_path, n_authority,
+                                    n_status + 1)
+                            }
+                        } else {
+                            break .Err("unknown http2 pseudo-header \"${error_echo(name)}\"")
+                        }
+                    } else if name == "connection" || name == "keep-alive"
+                            || name == "proxy-connection"
+                            || name == "transfer-encoding"
+                            || name == "upgrade" || name == "host" {
+                        break .Err("http2 connection-specific header \"${error_echo(name)}\" is malformed")
+                    } else if name == "te" && value != "trailers" {
+                        break .Err("http2 te header may only carry \"trailers\"")
+                    } else {
+                        continue(i + 1, true, n_method, n_scheme, n_path,
+                            n_authority, n_status)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------- connection state machine ----------
+
+pub enum H2EventKind {
+    Settings
+    SettingsAck
+    Headers
+    Trailers
+    Data
+    Ping
+    PingAck
+    Goaway
+    RstStream
+    WindowUpdate
+    StreamRefused
+}
+
+pub struct H2Event {
+    kind: H2EventKind
+    stream_id: u64
+    headers: Vec<(str, str)>
+    data: Vec<u8>
+    end_stream: bool
+    error_code: u64
+    last_stream_id: u64
+}
+
+fn h2_event(kind: H2EventKind, stream_id: u64) -> H2Event {
+    H2Event { kind: kind.clone(), stream_id: stream_id,
+        headers: Vec.new<(str, str)>(), data: Vec.new<u8>(),
+        end_stream: false, error_code: 0, last_stream_id: 0 }
+}
+
+struct H2StreamState {
+    id: u64
+    state: u64
+    recv_window: i64
+    send_window: i64
+    headers_sent: bool
+    headers_received: bool
+}
+
+pub linear struct H2Connection {
+    is_server: bool
+    buf: Vec<u8>
+    start: u64
+    poisoned: bool
+    preface_done: bool
+    peer_settings_done: bool
+    encoder: HpackEncoder
+    decoder: HpackDecoder
+    streams: Vec<H2StreamState>
+    conn_recv_window: i64
+    conn_send_window: i64
+    peer_initial_window: u64
+    local_initial_window: u64
+    peer_max_frame: u64
+    local_max_frame: u64
+    peer_max_header_list: u64
+    max_concurrent_local: u64
+    last_peer_stream_id: u64
+    next_local_stream_id: u64
+    block_stream: u64
+    block: Vec<u8>
+    block_frames: u64
+    block_end_stream: bool
+    block_refused: bool
+    pending_out: Vec<u8>
+    goaway_received: bool
+    goaway_sent: bool
+    last_error_code: u64
+}
+
+fn h2_local_settings() -> Vec<(u64, u64)> {
+    let out = Vec.new<(u64, u64)>()
+    out.push((H2_SETTING_HEADER_TABLE_SIZE, H2_DEFAULT_HEADER_TABLE_SIZE))
+    out.push((H2_SETTING_ENABLE_PUSH, 0))
+    out.push((H2_SETTING_MAX_CONCURRENT_STREAMS,
+        H2_DEFAULT_MAX_CONCURRENT_STREAMS))
+    out.push((H2_SETTING_INITIAL_WINDOW_SIZE, DEFAULT_FLOW_CONTROL_WINDOW))
+    out.push((H2_SETTING_MAX_FRAME_SIZE, H2_DEFAULT_MAX_FRAME_PAYLOAD))
+    out.push((H2_SETTING_MAX_HEADER_LIST_SIZE, H2_MAX_HEADER_LIST_BYTES))
+    out
+}
+
+fn h2_new_connection(is_server: bool) -> H2Connection {
+    H2Connection {
+        is_server: is_server,
+        buf: Vec.new<u8>(), start: 0, poisoned: false,
+        preface_done: !is_server, peer_settings_done: false,
+        encoder: HpackEncoder.new(), decoder: HpackDecoder.new(),
+        streams: Vec.new<H2StreamState>(),
+        conn_recv_window: DEFAULT_FLOW_CONTROL_WINDOW.to_i64(),
+        conn_send_window: DEFAULT_FLOW_CONTROL_WINDOW.to_i64(),
+        peer_initial_window: DEFAULT_FLOW_CONTROL_WINDOW,
+        local_initial_window: DEFAULT_FLOW_CONTROL_WINDOW,
+        peer_max_frame: H2_DEFAULT_MAX_FRAME_PAYLOAD,
+        local_max_frame: H2_DEFAULT_MAX_FRAME_PAYLOAD,
+        peer_max_header_list: 0,
+        max_concurrent_local: H2_DEFAULT_MAX_CONCURRENT_STREAMS,
+        last_peer_stream_id: 0,
+        next_local_stream_id: if is_server { 2 } else { 1 },
+        block_stream: 0, block: Vec.new<u8>(), block_frames: 0,
+        block_end_stream: false, block_refused: false,
+        pending_out: Vec.new<u8>(),
+        goaway_received: false, goaway_sent: false,
+        last_error_code: H2_ERR_PROTOCOL_ERROR,
+    }
+}
+
+/// Server side: feed the client's preface + frames to receive();
+/// send initial_bytes() (our SETTINGS) first.
+pub fn H2Connection.server() -> H2Connection {
+    h2_new_connection(true)
+}
+
+/// Client side: send initial_bytes() (preface + SETTINGS) first,
+/// then open_stream() per call.
+pub fn H2Connection.client() -> H2Connection {
+    h2_new_connection(false)
+}
+
+pub fn H2Connection.close(move c: H2Connection) {
+    let H2Connection { encoder, decoder, .. } = move c
+    encoder.close()
+    decoder.close()
+}
+
+pub fn H2Connection.initial_bytes(c: H2Connection) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    if !c.is_server {
+        for b in h2_client_preface() { out.push(b) }
+    }
+    match encode_h2_settings_frame(h2_local_settings()) {
+        .Ok(frame) => { for b in frame { out.push(b) } },
+        .Err(_) => {},
+    }
+    out
+}
+
+pub fn H2Connection.is_poisoned(c: H2Connection) -> bool { c.poisoned }
+
+/// Error code for the GOAWAY the caller should send after receive()
+/// returns .Err (PROTOCOL_ERROR unless a more specific code applies).
+pub fn H2Connection.last_error_code(c: H2Connection) -> u64 {
+    c.last_error_code
+}
+
+/// Bytes the connection generated on its own (SETTINGS ACK, PING
+/// ACK, REFUSED_STREAM resets). Drain after every receive().
+pub fn H2Connection.take_pending(mut c: H2Connection) -> Vec<u8> {
+    let out = c.pending_out.clone()
+    c.pending_out.clear()
+    out
+}
+
+pub fn H2Connection.goaway_bytes(mut c: H2Connection,
+        error_code: u64) -> Vec<u8> {
+    c.goaway_sent = true
+    match encode_h2_goaway_frame(c.last_peer_stream_id, error_code,
+            Vec.new<u8>()) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<u8>(),
+    }
+}
+
+fn h2_stream_index(c: H2Connection, id: u64) -> u64 {
+    loop (i: u64 = 0) {
+        if i >= c.streams.len() {
+            break 18446744073709551615
+        } else if c.streams[i].id == id {
+            break i
+        } else {
+            continue(i + 1)
+        }
+    }
+}
+
+pub fn H2Connection.stream_state(c: H2Connection, id: u64) -> u64 {
+    let i = h2_stream_index(c, id)
+    if i == 18446744073709551615 {
+        H2_STREAM_IDLE
+    } else {
+        c.streams[i].state
+    }
+}
+
+pub fn H2Connection.open_stream_count(c: H2Connection) -> u64 {
+    loop (i: u64 = 0, n: u64 = 0) {
+        if i >= c.streams.len() {
+            break n
+        } else if c.streams[i].state == H2_STREAM_OPEN
+                || c.streams[i].state == H2_STREAM_HALF_CLOSED_REMOTE
+                || c.streams[i].state == H2_STREAM_HALF_CLOSED_LOCAL {
+            continue(i + 1, n + 1)
+        } else {
+            continue(i + 1, n)
+        }
+    }
+}
+
+/// Allocate the next client-initiated stream id. Servers never
+/// initiate streams in this package (push is disabled), so this is
+/// an error there rather than a silently wrong-parity id.
+pub fn H2Connection.open_stream(mut c: H2Connection)
+        -> Result<u64, str> {
+    if c.is_server {
+        .Err("http2 server does not initiate streams (push is disabled)")
+    } else if c.poisoned {
+        .Err("http2 connection is poisoned")
+    } else if c.goaway_received {
+        .Err("http2 peer sent GOAWAY; no new streams")
+    } else if c.next_local_stream_id > H2_MAX_STREAM_ID {
+        .Err("http2 stream id space exhausted; reconnect")
+    } else {
+        let id = c.next_local_stream_id
+        c.next_local_stream_id += 2
+        c.streams.push(H2StreamState { id: id, state: H2_STREAM_IDLE,
+            recv_window: c.local_initial_window.to_i64(),
+            send_window: c.peer_initial_window.to_i64(),
+            headers_sent: false,
+            headers_received: false })
+        .Ok(id)
+    }
+}
+
+fn h2_fail(mut c: H2Connection, code: u64, message: str)
+        -> Result<Vec<H2Event>, str> {
+    c.poisoned = true
+    c.last_error_code = code
+    c.buf.clear()
+    c.start = 0
+    .Err("${message}; connection poisoned, send GOAWAY and close")
+}
+
+// Apply one SETTINGS payload. Returns an error message or "".
+fn h2_apply_settings(mut c: H2Connection,
+        settings: Vec<(u64, u64)>) -> str {
+    loop (i: u64 = 0) {
+        if i >= settings.len() {
+            break ""
+        } else {
+            let id = settings[i].0
+            let value = settings[i].1
+            if id == H2_SETTING_ENABLE_PUSH && value > 1 {
+                break "http2 SETTINGS_ENABLE_PUSH must be 0 or 1"
+            } else if id == H2_SETTING_INITIAL_WINDOW_SIZE
+                    && value > MAX_FLOW_CONTROL_WINDOW {
+                break "http2 SETTINGS_INITIAL_WINDOW_SIZE exceeds 2^31-1"
+            } else if id == H2_SETTING_MAX_FRAME_SIZE
+                    && (value < 16384
+                        || value > H2_MAX_FRAME_PAYLOAD_LIMIT) {
+                break "http2 SETTINGS_MAX_FRAME_SIZE outside 16384..=16777215"
+            } else {
+                if id == H2_SETTING_HEADER_TABLE_SIZE {
+                    c.encoder.set_max_table_size(value)
+                } else if id == H2_SETTING_INITIAL_WINDOW_SIZE {
+                    // Existing streams' send windows shift by the
+                    // delta; the result may go negative, and a
+                    // result above 2^31-1 is a flow-control error
+                    // handled by the caller via the sentinel below.
+                    let delta = value.to_i64()
+                        - c.peer_initial_window.to_i64()
+                    c.peer_initial_window = value
+                    loop (j: u64 = 0) {
+                        if j >= c.streams.len() {
+                            break
+                        } else {
+                            if c.streams[j].state != H2_STREAM_CLOSED
+                                    && c.streams[j].state
+                                        != H2_STREAM_IDLE {
+                                c.streams[j].send_window += delta
+                            }
+                            continue(j + 1)
+                        }
+                    }
+                } else if id == H2_SETTING_MAX_FRAME_SIZE {
+                    c.peer_max_frame = value
+                } else if id == H2_SETTING_MAX_HEADER_LIST_SIZE {
+                    c.peer_max_header_list = value
+                }
+                // Unknown identifiers are ignored (RFC 9113 6.5.2).
+                continue(i + 1)
+            }
+        }
+    }
+}
+
+fn h2_send_window_overflow(c: H2Connection) -> bool {
+    loop (i: u64 = 0) {
+        if i >= c.streams.len() {
+            break false
+        } else if c.streams[i].send_window
+                > MAX_FLOW_CONTROL_WINDOW.to_i64() {
+            break true
+        } else {
+            continue(i + 1)
+        }
+    }
+}
+
+// Strip HEADERS/DATA padding. Returns (content, error): exactly one
+// of the two is meaningful; error is "" on success. `extra` is the
+// priority-field length for HEADERS (0 or 5).
+fn h2_unpad(payload: Vec<u8>, padded: bool, extra: u64)
+        -> (Vec<u8>, str) {
+    if !padded {
+        if payload.len() < extra {
+            (Vec.new<u8>(), "http2 frame too short for its priority field")
+        } else {
+            (payload.slice(extra, payload.len()), "")
+        }
+    } else if payload.is_empty() {
+        (Vec.new<u8>(), "http2 padded frame has no pad-length byte")
+    } else {
+        let pad = payload[0].to_u64()
+        if 1 + extra + pad > payload.len() {
+            (Vec.new<u8>(),
+                "http2 padding of ${pad} bytes exceeds the frame payload")
+        } else {
+            // Padding bytes must be zero (RFC 9113 6.1/6.2): a peer
+            // smuggling data in padding is framing ambiguity.
+            let nonzero = loop (i: u64 = 0) {
+                if i >= pad {
+                    break false
+                } else if payload[payload.len() - pad + i] != 0 {
+                    break true
+                } else {
+                    continue(i + 1)
+                }
+            }
+            if nonzero {
+                (Vec.new<u8>(), "http2 padding bytes must be zero")
+            } else {
+                (payload.slice(1 + extra, payload.len() - pad), "")
+            }
+        }
+    }
+}
+
+// Complete a header block: HPACK-decode (always, even for a refused
+// stream, so the dynamic table stays in sync), validate, transition
+// the stream, and queue the event. Error is (error_code, message).
+fn h2_complete_header_block(mut c: H2Connection,
+        mut events: Vec<H2Event>) -> Result<(), (u64, str)> {
+    let stream_id = c.block_stream
+    let end_stream = c.block_end_stream
+    let refused = c.block_refused
+    let block = c.block.clone()
+    c.block_stream = 0
+    c.block.clear()
+    c.block_frames = 0
+    c.block_end_stream = false
+    c.block_refused = false
+    match c.decoder.decode(block) {
+        .Err(m) => .Err((H2_ERR_COMPRESSION_ERROR, m)),
+        .Ok(fields) => {
+            if refused {
+                match encode_h2_rst_stream_frame(stream_id,
+                        H2_ERR_REFUSED_STREAM) {
+                    .Ok(frame) => {
+                        for b in frame { c.pending_out.push(b) }
+                    },
+                    .Err(_) => {},
+                }
+                let ev = h2_event(.StreamRefused, stream_id)
+                ev.error_code = H2_ERR_REFUSED_STREAM
+                events.push(ev)
+                .Ok(())
+            } else {
+                let idx = h2_stream_index(c, stream_id)
+                if idx == 18446744073709551615 {
+                    .Err((H2_ERR_PROTOCOL_ERROR,
+                        "http2 header block for unknown stream ${stream_id}"))
+                } else {
+                    let trailers = c.streams[idx].headers_received
+                    let kind = if trailers {
+                        2
+                    } else if c.is_server {
+                        0
+                    } else {
+                        1
+                    }
+                    if trailers && !end_stream {
+                        .Err((H2_ERR_PROTOCOL_ERROR,
+                            "http2 trailers on stream ${stream_id} without END_STREAM"))
+                    } else {
+                        match h2_validate_header_list(fields, kind) {
+                            .Err(m) => .Err((H2_ERR_PROTOCOL_ERROR, m)),
+                            .Ok(_) => {
+                                // Interim 1xx responses (except 101,
+                                // which HTTP/2 forbids) do not finish
+                                // the header phase.
+                                let status = header_value(fields.clone(),
+                                    ":status")
+                                let interim = kind == 1 && !end_stream
+                                    && match status {
+                                        .Some(v) => v.starts_with("1"),
+                                        .None => false,
+                                    }
+                                let status101 = match status {
+                                    .Some(v) => v == "101",
+                                    .None => false,
+                                }
+                                if status101 {
+                                    .Err((H2_ERR_PROTOCOL_ERROR,
+                                        "http2 :status 101 is forbidden"))
+                                } else {
+                                    if !interim {
+                                        c.streams[idx].headers_received = true
+                                    }
+                                    if end_stream {
+                                        let st = c.streams[idx].state
+                                        c.streams[idx].state =
+                                            if st == H2_STREAM_HALF_CLOSED_LOCAL {
+                                                H2_STREAM_CLOSED
+                                            } else {
+                                                H2_STREAM_HALF_CLOSED_REMOTE
+                                            }
+                                    }
+                                    let ev = h2_event(
+                                        if trailers {
+                                            .Trailers
+                                        } else {
+                                            .Headers
+                                        }, stream_id)
+                                    ev.headers = fields
+                                    ev.end_stream = end_stream
+                                    events.push(ev)
+                                    .Ok(())
+                                }
+                            },
+                        }
+                    }
+                }
+            }
+        },
+    }
+}
+
+/// Feed inbound bytes; returns the events completed by them (possibly
+/// none, when a frame is still incomplete). On .Err the connection
+/// is poisoned: send goaway_bytes(last_error_code()) and close. The
+/// caller must also drain take_pending() after every call.
+pub fn H2Connection.receive(mut c: H2Connection, data: [u8])
+        -> Result<Vec<H2Event>, str> {
+    if c.poisoned {
+        .Err("http2 connection is poisoned by an earlier framing error; send GOAWAY and close")
+    } else if data.len() > H2_MAX_BUFFERED_BYTES
+            || c.buf.len() - c.start
+                > H2_MAX_BUFFERED_BYTES - data.len() {
+        h2_fail(mut c, H2_ERR_ENHANCE_YOUR_CALM,
+            "http2 receive buffer would exceed ${H2_MAX_BUFFERED_BYTES} bytes; drain events between feeds")
+    } else {
+        if c.start > 0 && c.start >= c.buf.len() - c.start {
+            c.buf = c.buf.slice(c.start, c.buf.len())
+            c.start = 0
+        }
+        for b in data { c.buf.push(b) }
+        let events = Vec.new<H2Event>()
+        loop {
+            let available = c.buf.len() - c.start
+            if !c.preface_done {
+                // Server: the 24-byte client preface, checked byte
+                // by byte as it arrives so a wrong protocol fails
+                // on the first mismatching byte.
+                let preface = h2_client_preface()
+                let check = if available < 24 { available } else { 24 }
+                let mismatch = loop (i: u64 = 0) {
+                    if i >= check {
+                        break false
+                    } else if c.buf[c.start + i] != preface[i] {
+                        break true
+                    } else {
+                        continue(i + 1)
+                    }
+                }
+                if mismatch {
+                    break h2_fail(mut c, H2_ERR_PROTOCOL_ERROR,
+                        "http2 client connection preface mismatch")
+                } else if available < 24 {
+                    break .Ok(events)
+                } else {
+                    c.start += 24
+                    c.preface_done = true
+                    continue
+                }
+            } else if available < 9 {
+                break .Ok(events)
+            } else {
+                let n = (c.buf[c.start].to_u64() << 16)
+                    | (c.buf[c.start + 1].to_u64() << 8)
+                    | c.buf[c.start + 2].to_u64()
+                if n > c.local_max_frame {
+                    break h2_fail(mut c, H2_ERR_FRAME_SIZE_ERROR,
+                        "http2 frame payload of ${n} bytes exceeds the advertised maximum of ${c.local_max_frame}")
+                } else if available < 9 + n {
+                    break .Ok(events)
+                } else {
+                    let frame = H2Frame {
+                        frame_type: c.buf[c.start + 3].to_u64(),
+                        flags: c.buf[c.start + 4].to_u64(),
+                        stream_id: h2_get_u32(c.buf, c.start + 5)
+                            & H2_MAX_STREAM_ID,
+                        payload: c.buf.slice(c.start + 9,
+                            c.start + 9 + n),
+                    }
+                    c.start += 9 + n
+                    if c.start >= c.buf.len() {
+                        c.buf.clear()
+                        c.start = 0
+                    }
+                    let outcome = h2_dispatch(mut c, mut events, frame)
+                    h2_prune_closed(mut c)
+                    match outcome {
+                        .Ok(_) => continue,
+                        .Err((code, message)) =>
+                            break h2_fail(mut c, code, message),
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+// Closed stream state is kept for the RST/WINDOW_UPDATE race, but
+// not without bound: past 4096 tracked streams, all but the most
+// recent 512 closed entries are forgotten (a frame for a forgotten
+// stream then reads as idle, which is the same refusal a peer that
+// waited that long deserves).
+fn h2_prune_closed(mut c: H2Connection) {
+    if c.streams.len() > 4096 {
+        let kept = Vec.new<H2StreamState>()
+        let closed_total = loop (i: u64 = 0, n: u64 = 0) {
+            if i >= c.streams.len() {
+                break n
+            } else if c.streams[i].state == H2_STREAM_CLOSED {
+                continue(i + 1, n + 1)
+            } else {
+                continue(i + 1, n)
+            }
+        }
+        let skip_closed = if closed_total > 512 {
+            closed_total - 512
+        } else {
+            0
+        }
+        loop (i: u64 = 0, skipped: u64 = 0) {
+            if i >= c.streams.len() {
+                break
+            } else if c.streams[i].state == H2_STREAM_CLOSED
+                    && skipped < skip_closed {
+                continue(i + 1, skipped + 1)
+            } else {
+                kept.push(H2StreamState { id: c.streams[i].id,
+                    state: c.streams[i].state,
+                    recv_window: c.streams[i].recv_window,
+                    send_window: c.streams[i].send_window,
+                    headers_sent: c.streams[i].headers_sent,
+                    headers_received: c.streams[i].headers_received })
+                continue(i + 1, skipped)
+            }
+        }
+        c.streams = kept
+    }
+}
+
+fn h2_dispatch(mut c: H2Connection, mut events: Vec<H2Event>,
+        frame: H2Frame) -> Result<(), (u64, str)> {
+    let ftype = frame.frame_type
+    let flags = frame.flags
+    let sid = frame.stream_id
+    let payload = frame.payload.clone()
+    if c.block_stream != 0
+            && !(ftype == H2_FRAME_CONTINUATION
+                && sid == c.block_stream) {
+        .Err((H2_ERR_PROTOCOL_ERROR,
+            "http2 frame type ${ftype} on stream ${sid} interleaved inside a header block"))
+    } else if !c.peer_settings_done && ftype != H2_FRAME_SETTINGS {
+        .Err((H2_ERR_PROTOCOL_ERROR,
+            "http2 first frame must be SETTINGS, got type ${ftype}"))
+    } else if ftype == H2_FRAME_SETTINGS {
+        if sid != 0 {
+            .Err((H2_ERR_PROTOCOL_ERROR,
+                "http2 SETTINGS on stream ${sid}, not the connection"))
+        } else if flags & H2_FLAG_ACK != 0 {
+            if !payload.is_empty() {
+                .Err((H2_ERR_FRAME_SIZE_ERROR,
+                    "http2 SETTINGS ACK with a payload"))
+            } else if !c.peer_settings_done {
+                .Err((H2_ERR_PROTOCOL_ERROR,
+                    "http2 first frame must be SETTINGS, not a SETTINGS ACK"))
+            } else {
+                events.push(h2_event(.SettingsAck, 0))
+                .Ok(())
+            }
+        } else {
+            match decode_h2_settings_payload(payload) {
+                .Err(m) => .Err((H2_ERR_FRAME_SIZE_ERROR, m)),
+                .Ok(settings) => {
+                    let problem = h2_apply_settings(mut c, settings)
+                    if !problem.is_empty() {
+                        let code = if problem.contains("INITIAL_WINDOW") {
+                            H2_ERR_FLOW_CONTROL_ERROR
+                        } else {
+                            H2_ERR_PROTOCOL_ERROR
+                        }
+                        .Err((code, problem))
+                    } else if h2_send_window_overflow(c) {
+                        .Err((H2_ERR_FLOW_CONTROL_ERROR,
+                            "http2 SETTINGS_INITIAL_WINDOW_SIZE pushed a stream window past 2^31-1"))
+                    } else {
+                        c.peer_settings_done = true
+                        for b in encode_h2_settings_ack() {
+                            c.pending_out.push(b)
+                        }
+                        events.push(h2_event(.Settings, 0))
+                        .Ok(())
+                    }
+                },
+            }
+        }
+    } else if ftype == H2_FRAME_PING {
+        if sid != 0 {
+            .Err((H2_ERR_PROTOCOL_ERROR,
+                "http2 PING on stream ${sid}, not the connection"))
+        } else if payload.len() != 8 {
+            .Err((H2_ERR_FRAME_SIZE_ERROR,
+                "http2 PING payload must be 8 bytes, got ${payload.len()}"))
+        } else if flags & H2_FLAG_ACK != 0 {
+            let ev = h2_event(.PingAck, 0)
+            ev.data = payload
+            events.push(ev)
+            .Ok(())
+        } else {
+            match encode_h2_ping_frame(true, payload) {
+                .Ok(pong) => {
+                    for b in pong { c.pending_out.push(b) }
+                },
+                .Err(_) => {},
+            }
+            let ev = h2_event(.Ping, 0)
+            ev.data = payload
+            events.push(ev)
+            .Ok(())
+        }
+    } else if ftype == H2_FRAME_GOAWAY {
+        if sid != 0 {
+            .Err((H2_ERR_PROTOCOL_ERROR,
+                "http2 GOAWAY on stream ${sid}, not the connection"))
+        } else {
+            match decode_h2_goaway_payload(payload) {
+                .Err(m) => .Err((H2_ERR_FRAME_SIZE_ERROR, m)),
+                .Ok((last, code, debug)) => {
+                    c.goaway_received = true
+                    let ev = h2_event(.Goaway, 0)
+                    ev.last_stream_id = last
+                    ev.error_code = code
+                    ev.data = debug
+                    events.push(ev)
+                    .Ok(())
+                },
+            }
+        }
+    } else if ftype == H2_FRAME_RST_STREAM {
+        if sid == 0 {
+            .Err((H2_ERR_PROTOCOL_ERROR,
+                "http2 RST_STREAM on the connection, not a stream"))
+        } else if payload.len() != 4 {
+            .Err((H2_ERR_FRAME_SIZE_ERROR,
+                "http2 RST_STREAM payload must be 4 bytes, got ${payload.len()}"))
+        } else {
+            let idx = h2_stream_index(c, sid)
+            if idx == 18446744073709551615
+                    || c.streams[idx].state == H2_STREAM_IDLE {
+                .Err((H2_ERR_PROTOCOL_ERROR,
+                    "http2 RST_STREAM for idle stream ${sid}"))
+            } else {
+                c.streams[idx].state = H2_STREAM_CLOSED
+                let ev = h2_event(.RstStream, sid)
+                ev.error_code = h2_get_u32(payload, 0)
+                events.push(ev)
+                .Ok(())
+            }
+        }
+    } else if ftype == H2_FRAME_WINDOW_UPDATE {
+        if payload.len() != 4 {
+            .Err((H2_ERR_FRAME_SIZE_ERROR,
+                "http2 WINDOW_UPDATE payload must be 4 bytes, got ${payload.len()}"))
+        } else {
+            let increment = h2_get_u32(payload, 0)
+                & MAX_FLOW_CONTROL_WINDOW
+            if increment == 0 {
+                .Err((H2_ERR_PROTOCOL_ERROR,
+                    "http2 WINDOW_UPDATE increment of 0"))
+            } else if sid == 0 {
+                let next = c.conn_send_window + increment.to_i64()
+                if next > MAX_FLOW_CONTROL_WINDOW.to_i64() {
+                    .Err((H2_ERR_FLOW_CONTROL_ERROR,
+                        "http2 connection send window past 2^31-1"))
+                } else {
+                    c.conn_send_window = next
+                    let ev = h2_event(.WindowUpdate, 0)
+                    ev.error_code = increment
+                    events.push(ev)
+                    .Ok(())
+                }
+            } else {
+                let idx = h2_stream_index(c, sid)
+                if idx == 18446744073709551615
+                        || c.streams[idx].state == H2_STREAM_IDLE {
+                    .Err((H2_ERR_PROTOCOL_ERROR,
+                        "http2 WINDOW_UPDATE for idle stream ${sid}"))
+                } else if c.streams[idx].state == H2_STREAM_CLOSED {
+                    // Recently-closed race: the peer granted credit
+                    // before seeing our END_STREAM. Ignored, as
+                    // RFC 9113 section 6.9 permits.
+                    .Ok(())
+                } else {
+                    let next = c.streams[idx].send_window
+                        + increment.to_i64()
+                    if next > MAX_FLOW_CONTROL_WINDOW.to_i64() {
+                        .Err((H2_ERR_FLOW_CONTROL_ERROR,
+                            "http2 stream ${sid} send window past 2^31-1"))
+                    } else {
+                        c.streams[idx].send_window = next
+                        let ev = h2_event(.WindowUpdate, sid)
+                        ev.error_code = increment
+                        events.push(ev)
+                        .Ok(())
+                    }
+                }
+            }
+        }
+    } else if ftype == H2_FRAME_PRIORITY {
+        if sid == 0 {
+            .Err((H2_ERR_PROTOCOL_ERROR,
+                "http2 PRIORITY on the connection, not a stream"))
+        } else if payload.len() != 5 {
+            .Err((H2_ERR_FRAME_SIZE_ERROR,
+                "http2 PRIORITY payload must be 5 bytes, got ${payload.len()}"))
+        } else {
+            .Ok(())
+        }
+    } else if ftype == H2_FRAME_PUSH_PROMISE {
+        .Err((H2_ERR_PROTOCOL_ERROR,
+            "http2 PUSH_PROMISE received but push is disabled (SETTINGS_ENABLE_PUSH 0)"))
+    } else if ftype == H2_FRAME_HEADERS {
+        h2_begin_headers(mut c, mut events, frame)
+    } else if ftype == H2_FRAME_CONTINUATION {
+        if c.block_stream == 0 || sid != c.block_stream {
+            .Err((H2_ERR_PROTOCOL_ERROR,
+                "http2 CONTINUATION on stream ${sid} without a header block in progress"))
+        } else if c.block_frames >= H2_MAX_HEADER_BLOCK_FRAMES
+                || payload.len() > H2_MAX_HEADER_BLOCK_BYTES
+                || c.block.len()
+                    > H2_MAX_HEADER_BLOCK_BYTES - payload.len() {
+            .Err((H2_ERR_ENHANCE_YOUR_CALM,
+                "http2 header block exceeds ${H2_MAX_HEADER_BLOCK_BYTES} bytes or ${H2_MAX_HEADER_BLOCK_FRAMES} frames (CONTINUATION flood)"))
+        } else {
+            for b in payload { c.block.push(b) }
+            c.block_frames += 1
+            if flags & H2_FLAG_END_HEADERS != 0 {
+                h2_complete_header_block(mut c, mut events)
+            } else {
+                .Ok(())
+            }
+        }
+    } else if ftype == H2_FRAME_DATA {
+        if sid == 0 {
+            .Err((H2_ERR_PROTOCOL_ERROR,
+                "http2 DATA on the connection, not a stream"))
+        } else {
+            let idx = h2_stream_index(c, sid)
+            if idx == 18446744073709551615
+                    || c.streams[idx].state == H2_STREAM_IDLE {
+                .Err((H2_ERR_PROTOCOL_ERROR,
+                    "http2 DATA for idle stream ${sid}"))
+            } else if c.streams[idx].state == H2_STREAM_CLOSED
+                    || c.streams[idx].state
+                        == H2_STREAM_HALF_CLOSED_REMOTE {
+                .Err((H2_ERR_STREAM_CLOSED,
+                    "http2 DATA for closed stream ${sid}"))
+            } else if !c.streams[idx].headers_received {
+                .Err((H2_ERR_PROTOCOL_ERROR,
+                    "http2 DATA before HEADERS on stream ${sid}"))
+            } else if payload.len().to_i64() > c.conn_recv_window
+                    || payload.len().to_i64()
+                        > c.streams[idx].recv_window {
+                .Err((H2_ERR_FLOW_CONTROL_ERROR,
+                    "http2 DATA of ${payload.len()} bytes on stream ${sid} beyond the flow-control window"))
+            } else {
+                // The whole payload, padding included, is charged.
+                c.conn_recv_window -= payload.len().to_i64()
+                c.streams[idx].recv_window -= payload.len().to_i64()
+                let (content, problem) = h2_unpad(payload,
+                    flags & H2_FLAG_PADDED != 0, 0)
+                if !problem.is_empty() {
+                    .Err((H2_ERR_PROTOCOL_ERROR, problem))
+                } else {
+                    let end_stream = flags & H2_FLAG_END_STREAM != 0
+                    if end_stream {
+                        let st = c.streams[idx].state
+                        c.streams[idx].state =
+                            if st == H2_STREAM_HALF_CLOSED_LOCAL {
+                                H2_STREAM_CLOSED
+                            } else {
+                                H2_STREAM_HALF_CLOSED_REMOTE
+                            }
+                    }
+                    let ev = h2_event(.Data, sid)
+                    ev.data = content
+                    ev.end_stream = end_stream
+                    events.push(ev)
+                    .Ok(())
+                }
+            }
+        }
+    } else {
+        // Unknown frame types are ignored (RFC 9113 section 4.1);
+        // the header-block interleave check above already ran.
+        .Ok(())
+    }
+}
+
+fn h2_begin_headers(mut c: H2Connection, mut events: Vec<H2Event>,
+        frame: H2Frame) -> Result<(), (u64, str)> {
+    let sid = frame.stream_id
+    let flags = frame.flags
+    if sid == 0 {
+        .Err((H2_ERR_PROTOCOL_ERROR,
+            "http2 HEADERS on the connection, not a stream"))
+    } else {
+        let extra = if flags & H2_FLAG_PRIORITY != 0 { 5 } else { 0 }
+        let (fragment, problem) = h2_unpad(frame.payload.clone(),
+            flags & H2_FLAG_PADDED != 0, extra)
+        if !problem.is_empty() {
+            .Err((H2_ERR_PROTOCOL_ERROR, problem))
+        } else if fragment.len() > H2_MAX_HEADER_BLOCK_BYTES {
+            .Err((H2_ERR_ENHANCE_YOUR_CALM,
+                "http2 header block exceeds ${H2_MAX_HEADER_BLOCK_BYTES} bytes"))
+        } else {
+            let idx = h2_stream_index(c, sid)
+            let end_stream = flags & H2_FLAG_END_STREAM != 0
+            if idx == 18446744073709551615 {
+                // New peer-initiated stream. Parity: clients open
+                // odd streams, servers even -- and push is disabled,
+                // so a client never accepts a new peer stream.
+                let peer_parity_ok = if c.is_server {
+                    sid % 2 == 1
+                } else {
+                    false
+                }
+                if !peer_parity_ok {
+                    .Err((H2_ERR_PROTOCOL_ERROR,
+                        "http2 HEADERS opens stream ${sid} with the wrong parity for this endpoint"))
+                } else if sid <= c.last_peer_stream_id {
+                    .Err((H2_ERR_PROTOCOL_ERROR,
+                        "http2 HEADERS opens stream ${sid} at or below the last peer stream ${c.last_peer_stream_id}"))
+                } else {
+                    c.last_peer_stream_id = sid
+                    let refused = c.open_stream_count()
+                        >= c.max_concurrent_local
+                    if !refused {
+                        c.streams.push(H2StreamState { id: sid,
+                            state: H2_STREAM_OPEN,
+                            recv_window:
+                                c.local_initial_window.to_i64(),
+                            send_window:
+                                c.peer_initial_window.to_i64(),
+                            headers_sent: false,
+            headers_received: false })
+                    }
+                    c.block_stream = sid
+                    c.block = fragment
+                    c.block_frames = 1
+                    c.block_end_stream = end_stream
+                    c.block_refused = refused
+                    if flags & H2_FLAG_END_HEADERS != 0 {
+                        h2_complete_header_block(mut c, mut events)
+                    } else {
+                        .Ok(())
+                    }
+                }
+            } else if c.streams[idx].state == H2_STREAM_IDLE {
+                .Err((H2_ERR_PROTOCOL_ERROR,
+                    "http2 HEADERS for idle stream ${sid} before it was opened"))
+            } else if c.streams[idx].state == H2_STREAM_CLOSED
+                    || c.streams[idx].state
+                        == H2_STREAM_HALF_CLOSED_REMOTE {
+                .Err((H2_ERR_STREAM_CLOSED,
+                    "http2 HEADERS for closed stream ${sid}"))
+            } else {
+                c.block_stream = sid
+                c.block = fragment
+                c.block_frames = 1
+                c.block_end_stream = end_stream
+                c.block_refused = false
+                if flags & H2_FLAG_END_HEADERS != 0 {
+                    h2_complete_header_block(mut c, mut events)
+                } else {
+                    .Ok(())
+                }
+            }
+        }
+    }
+}
+
+// ---------- outbound ----------
+
+/// Send a header block (request, response, or trailers -- decided by
+/// role and stream phase, validated either way), split into HEADERS
+/// + CONTINUATION frames at the peer's maximum frame size. Returns
+/// the wire bytes for the caller to write to the socket.
+pub fn H2Connection.send_headers(mut c: H2Connection, stream_id: u64,
+        fields: Vec<(str, str)>, end_stream: bool)
+        -> Result<Vec<u8>, str> {
+    if c.poisoned {
+        .Err("http2 connection is poisoned")
+    } else {
+        let idx = h2_stream_index(c, stream_id)
+        if idx == 18446744073709551615 {
+            .Err("http2 send_headers for unknown stream ${stream_id}")
+        } else {
+            let state = c.streams[idx].state
+            let trailers = c.streams[idx].headers_sent
+                && !(state == H2_STREAM_IDLE)
+            let kind = if trailers {
+                2
+            } else if c.is_server {
+                1
+            } else {
+                0
+            }
+            let phase_ok = if c.is_server {
+                state == H2_STREAM_OPEN
+                    || state == H2_STREAM_HALF_CLOSED_REMOTE
+            } else if trailers {
+                state == H2_STREAM_OPEN
+            } else {
+                state == H2_STREAM_IDLE
+            }
+            if !phase_ok {
+                .Err("http2 cannot send headers on stream ${stream_id} in its current state")
+            } else if trailers && !end_stream {
+                .Err("http2 trailers must end the stream")
+            } else {
+                match h2_validate_header_list(fields.clone(), kind) {
+                    .Err(m) => .Err(m),
+                    .Ok(_) => {
+                        let list_bytes = loop (i: u64 = 0, acc: u64 = 0) {
+                            if i >= fields.len() {
+                                break acc
+                            } else {
+                                continue(i + 1, acc + h2_entry_size(
+                                    fields[i].0, fields[i].1))
+                            }
+                        }
+                        if c.peer_max_header_list != 0
+                                && list_bytes > c.peer_max_header_list {
+                            .Err("http2 header list of ${list_bytes} bytes exceeds the peer limit of ${c.peer_max_header_list}")
+                        } else {
+                            match c.encoder.encode(fields.clone()) {
+                                .Err(m) => .Err(m),
+                                .Ok(block) => {
+                                    if block.len()
+                                            > H2_MAX_HEADER_BLOCK_BYTES {
+                                        .Err("http2 encoded header block exceeds ${H2_MAX_HEADER_BLOCK_BYTES} bytes")
+                                    } else {
+                                        let out = Vec.new<u8>()
+                                        let first_len = if block.len()
+                                                > c.peer_max_frame {
+                                            c.peer_max_frame
+                                        } else {
+                                            block.len()
+                                        }
+                                        let first_flags =
+                                            (if end_stream {
+                                                H2_FLAG_END_STREAM
+                                            } else { 0 })
+                                            | (if first_len == block.len() {
+                                                H2_FLAG_END_HEADERS
+                                            } else { 0 })
+                                        match encode_h2_frame_checked(
+                                                H2_FRAME_HEADERS,
+                                                first_flags, stream_id,
+                                                block.slice(0, first_len)) {
+                                            .Err(m) => .Err(m),
+                                            .Ok(frame) => {
+                                                for b in frame {
+                                                    out.push(b)
+                                                }
+                                                let rest = loop (
+                                                        pos: u64 = first_len) {
+                                                    if pos >= block.len() {
+                                                        break ""
+                                                    } else {
+                                                        let take = if block.len() - pos > c.peer_max_frame {
+                                                            c.peer_max_frame
+                                                        } else {
+                                                            block.len() - pos
+                                                        }
+                                                        let last = pos + take
+                                                            == block.len()
+                                                        match encode_h2_frame_checked(
+                                                                H2_FRAME_CONTINUATION,
+                                                                if last {
+                                                                    H2_FLAG_END_HEADERS
+                                                                } else { 0 },
+                                                                stream_id,
+                                                                block.slice(pos, pos + take)) {
+                                                            .Err(m) => break m,
+                                                            .Ok(f) => {
+                                                                for b in f {
+                                                                    out.push(b)
+                                                                }
+                                                                continue(pos + take)
+                                                            },
+                                                        }
+                                                    }
+                                                }
+                                                if !rest.is_empty() {
+                                                    .Err(rest)
+                                                } else {
+                                                    let status = header_value(
+                                                        fields.clone(),
+                                                        ":status")
+                                                    let interim = kind == 1
+                                                        && !end_stream
+                                                        && match status {
+                                                            .Some(v) =>
+                                                                v.starts_with("1"),
+                                                            .None => false,
+                                                        }
+                                                    if !interim {
+                                                        c.streams[idx].headers_sent = true
+                                                    }
+                                                    c.streams[idx].state =
+                                                        if end_stream {
+                                                            if state == H2_STREAM_HALF_CLOSED_REMOTE {
+                                                                H2_STREAM_CLOSED
+                                                            } else {
+                                                                H2_STREAM_HALF_CLOSED_LOCAL
+                                                            }
+                                                        } else if state == H2_STREAM_IDLE {
+                                                            H2_STREAM_OPEN
+                                                        } else {
+                                                            state
+                                                        }
+                                                    .Ok(out)
+                                                }
+                                            },
+                                        }
+                                    }
+                                },
+                            }
+                        }
+                    },
+                }
+            }
+        }
+    }
+}
+
+/// Send DATA, chunked at the peer's maximum frame size. Atomic with
+/// respect to flow control: if the whole payload does not fit the
+/// connection and stream send windows, nothing is sent and the
+/// caller waits for WINDOW_UPDATE (or sends a smaller piece).
+/// END_STREAM rides the last chunk; empty data with end_stream
+/// sends one empty DATA frame.
+pub fn H2Connection.send_data(mut c: H2Connection, stream_id: u64,
+        data: [u8], end_stream: bool) -> Result<Vec<u8>, str> {
+    if c.poisoned {
+        .Err("http2 connection is poisoned")
+    } else {
+        let idx = h2_stream_index(c, stream_id)
+        if idx == 18446744073709551615 {
+            .Err("http2 send_data for unknown stream ${stream_id}")
+        } else {
+            let state = c.streams[idx].state
+            if state != H2_STREAM_OPEN
+                    && state != H2_STREAM_HALF_CLOSED_REMOTE {
+                .Err("http2 cannot send DATA on stream ${stream_id} in its current state")
+            } else if data.len().to_i64() > c.conn_send_window
+                    || data.len().to_i64()
+                        > c.streams[idx].send_window {
+                .Err("http2 DATA of ${data.len()} bytes exceeds the flow-control window (connection ${c.conn_send_window}, stream ${c.streams[idx].send_window}); wait for WINDOW_UPDATE")
+            } else {
+                let out = Vec.new<u8>()
+                let problem = if data.is_empty() {
+                    match encode_h2_frame_checked(H2_FRAME_DATA,
+                            if end_stream { H2_FLAG_END_STREAM } else { 0 },
+                            stream_id, Vec.new<u8>()) {
+                        .Err(m) => m,
+                        .Ok(f) => {
+                            for b in f { out.push(b) }
+                            ""
+                        },
+                    }
+                } else {
+                    loop (pos: u64 = 0) {
+                        if pos >= data.len() {
+                            break ""
+                        } else {
+                            let take = if data.len() - pos
+                                    > c.peer_max_frame {
+                                c.peer_max_frame
+                            } else {
+                                data.len() - pos
+                            }
+                            let last = pos + take == data.len()
+                            match encode_h2_frame_checked(H2_FRAME_DATA,
+                                    if last && end_stream {
+                                        H2_FLAG_END_STREAM
+                                    } else { 0 },
+                                    stream_id,
+                                    h2_copy(data, pos, pos + take)) {
+                                .Err(m) => break m,
+                                .Ok(f) => {
+                                    for b in f { out.push(b) }
+                                    continue(pos + take)
+                                },
+                            }
+                        }
+                    }
+                }
+                if !problem.is_empty() {
+                    .Err(problem)
+                } else {
+                    c.conn_send_window -= data.len().to_i64()
+                    c.streams[idx].send_window -= data.len().to_i64()
+                    if end_stream {
+                        c.streams[idx].state =
+                            if state == H2_STREAM_HALF_CLOSED_REMOTE {
+                                H2_STREAM_CLOSED
+                            } else {
+                                H2_STREAM_HALF_CLOSED_LOCAL
+                            }
+                    }
+                    .Ok(out)
+                }
+            }
+        }
+    }
+}
+
+/// Grant receive credit back after the handler consumed DATA:
+/// returns WINDOW_UPDATE frames for the connection and the stream.
+/// Replenishing past 2^31-1 is refused, never wrapped.
+pub fn H2Connection.replenish_recv(mut c: H2Connection,
+        stream_id: u64, bytes: u64) -> Result<Vec<u8>, str> {
+    if bytes == 0 || bytes > MAX_FLOW_CONTROL_WINDOW {
+        .Err("http2 replenish amount must be in 1..=2147483647")
+    } else if c.conn_recv_window + bytes.to_i64()
+            > MAX_FLOW_CONTROL_WINDOW.to_i64() {
+        .Err("http2 connection receive window would pass 2^31-1")
+    } else {
+        let idx = h2_stream_index(c, stream_id)
+        if idx != 18446744073709551615
+                && c.streams[idx].state != H2_STREAM_CLOSED
+                && c.streams[idx].recv_window + bytes.to_i64()
+                    > MAX_FLOW_CONTROL_WINDOW.to_i64() {
+            .Err("http2 stream ${stream_id} receive window would pass 2^31-1")
+        } else {
+            c.conn_recv_window += bytes.to_i64()
+            let out = Vec.new<u8>()
+            match encode_h2_window_update_frame(0, bytes) {
+                .Ok(f) => { for b in f { out.push(b) } },
+                .Err(_) => {},
+            }
+            if idx != 18446744073709551615
+                    && c.streams[idx].state != H2_STREAM_CLOSED {
+                c.streams[idx].recv_window += bytes.to_i64()
+                match encode_h2_window_update_frame(stream_id, bytes) {
+                    .Ok(f) => { for b in f { out.push(b) } },
+                    .Err(_) => {},
+                }
+            }
+            .Ok(out)
+        }
+    }
+}
+
+pub fn H2Connection.send_rst(mut c: H2Connection, stream_id: u64,
+        error_code: u64) -> Result<Vec<u8>, str> {
+    let idx = h2_stream_index(c, stream_id)
+    if idx == 18446744073709551615 {
+        .Err("http2 send_rst for unknown stream ${stream_id}")
+    } else {
+        match encode_h2_rst_stream_frame(stream_id, error_code) {
+            .Err(m) => .Err(m),
+            .Ok(frame) => {
+                c.streams[idx].state = H2_STREAM_CLOSED
+                .Ok(frame)
+            },
+        }
+    }
+}
+
+pub fn H2Connection.send_ping(c: H2Connection, opaque: [u8])
+        -> Result<Vec<u8>, str> {
+    if c.poisoned {
+        .Err("http2 connection is poisoned")
+    } else {
+        encode_h2_ping_frame(false, opaque)
+    }
+}
+
+// ---------- gRPC over HTTP/2 shapes ----------
+
+fn h2_check_user_metadata(metadata: Vec<(str, str)>)
+        -> Result<(), str> {
+    // User metadata goes through the package's own rules: no
+    // transport-owned keys, no duplicates of sensitive keys, bounded
+    // sizes. Pseudo-headers are not metadata at all.
+    let pseudo = loop (i: u64 = 0) {
+        if i >= metadata.len() {
+            break false
+        } else if metadata[i].0.starts_with(":") {
+            break true
+        } else {
+            continue(i + 1)
+        }
+    }
+    if pseudo {
+        .Err("grpc metadata must not carry pseudo-headers")
+    } else {
+        validate_user_metadata(metadata)
+    }
+}
+
+/// Request header block for one gRPC call: :method POST, :scheme,
+/// :path (the method path), :authority, content-type
+/// application/grpc, te: trailers, then user metadata.
+pub fn h2_grpc_request_headers(scheme: str, authority: str,
+        path: str, metadata: Vec<(str, str)>)
+        -> Result<Vec<(str, str)>, str> {
+    if scheme != "https" && scheme != "http" {
+        .Err("grpc :scheme must be \"https\" or \"http\"")
+    } else if authority.is_empty() {
+        .Err("grpc :authority must not be empty")
+    } else {
+        match parse_method_path(path.clone()) {
+            .Err(m) => .Err(m),
+            .Ok(_) => {
+                match h2_check_user_metadata(metadata.clone()) {
+                    .Err(m) => .Err(m),
+                    .Ok(_) => {
+                        let out = Vec.new<(str, str)>()
+                        out.push((":method", "POST"))
+                        out.push((":scheme", scheme.clone()))
+                        out.push((":path", path.clone()))
+                        out.push((":authority", authority.clone()))
+                        out.push(("content-type", GRPC_CONTENT_TYPE))
+                        out.push(("te", "trailers"))
+                        for i in 0..metadata.len() {
+                            out.push((metadata[i].0.clone(),
+                                metadata[i].1.clone()))
+                        }
+                        .Ok(out)
+                    },
+                }
+            },
+        }
+    }
+}
+
+/// Response header block: :status 200, content-type
+/// application/grpc, then user metadata. (A trailers-only error
+/// response is h2_grpc_trailers with a :status prepended by the
+/// caller through send_headers validation -- see
+/// h2_grpc_trailers_only_headers.)
+pub fn h2_grpc_response_headers(metadata: Vec<(str, str)>)
+        -> Result<Vec<(str, str)>, str> {
+    match h2_check_user_metadata(metadata.clone()) {
+        .Err(m) => .Err(m),
+        .Ok(_) => {
+            let out = Vec.new<(str, str)>()
+            out.push((":status", "200"))
+            out.push(("content-type", GRPC_CONTENT_TYPE))
+            for i in 0..metadata.len() {
+                out.push((metadata[i].0.clone(), metadata[i].1.clone()))
+            }
+            .Ok(out)
+        },
+    }
+}
+
+/// Trailer block finishing a call: user metadata, then grpc-status
+/// (and grpc-message when non-empty) from the checked trailer
+/// builder. User metadata may not smuggle its own grpc-status.
+pub fn h2_grpc_trailers(status: GrpcStatus,
+        metadata: Vec<(str, str)>) -> Result<Vec<(str, str)>, str> {
+    match h2_check_user_metadata(metadata.clone()) {
+        .Err(m) => .Err(m),
+        .Ok(_) => {
+            match status_trailers_checked(status) {
+                .Err(m) => .Err(m),
+                .Ok(trailers) => {
+                    let out = Vec.new<(str, str)>()
+                    for i in 0..metadata.len() {
+                        out.push((metadata[i].0.clone(),
+                            metadata[i].1.clone()))
+                    }
+                    for i in 0..trailers.len() {
+                        out.push((trailers[i].0.clone(),
+                            trailers[i].1.clone()))
+                    }
+                    .Ok(out)
+                },
+            }
+        },
+    }
+}
+
+/// Trailers-only response header block (error before any message):
+/// :status 200, content-type, user metadata, grpc-status/message.
+/// Send with end_stream = true as the stream's first header block;
+/// the peer reads it with is_trailers_only + parse_status.
+pub fn h2_grpc_trailers_only_headers(status: GrpcStatus,
+        metadata: Vec<(str, str)>) -> Result<Vec<(str, str)>, str> {
+    match h2_grpc_trailers(status, metadata.clone()) {
+        .Err(m) => .Err(m),
+        .Ok(trailers) => {
+            let out = Vec.new<(str, str)>()
+            out.push((":status", "200"))
+            out.push(("content-type", GRPC_CONTENT_TYPE))
+            for i in 0..trailers.len() {
+                out.push((trailers[i].0.clone(), trailers[i].1.clone()))
+            }
+            .Ok(out)
+        },
+    }
+}
+
+/// Send one gRPC message as DATA: the 5-byte length-prefixed frame
+/// from encode_frame_checked, carried in DATA frames under flow
+/// control. end_stream finishes the call's sending side.
+pub fn H2Connection.send_grpc_message(mut c: H2Connection,
+        stream_id: u64, payload: [u8], compressed: bool,
+        end_stream: bool) -> Result<Vec<u8>, str> {
+    match encode_frame_checked(payload, compressed,
+            DEFAULT_MAX_MESSAGE_BYTES) {
+        .Err(m) => .Err(m),
+        .Ok(framed) => c.send_data(stream_id, framed, end_stream),
+    }
+}

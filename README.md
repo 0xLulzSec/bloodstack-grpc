@@ -1,10 +1,12 @@
 # bloodstack-grpc
 
-Protocol Buffers wire format, `.proto` schema parsing, and gRPC message
-framing in **pure Blood Lang**. No FFI, no dependencies: one Blood package
-that encodes and decodes the bytes gRPC actually puts on the wire, reads
-the schema those bytes came from, and builds the status trailers that
-finish every call.
+Protocol Buffers wire format, `.proto` schema parsing, gRPC message
+framing, and HTTP/2 transport framing with HPACK in **pure Blood Lang**.
+No FFI, no dependencies: one Blood package that encodes and decodes the
+bytes gRPC actually puts on the wire -- length-prefixed messages inside
+HTTP/2 DATA frames, header blocks, flow control -- reads the schema
+those bytes came from, and builds the status trailers that finish
+every call.
 
 ## What is in the package
 
@@ -14,7 +16,8 @@ finish every call.
 | `proto.blood` | `.proto` parser (messages, enums, services, maps, oneofs, reserved ranges, options, streaming rpc) plus schema validation and a dispatch table |
 | `grpc.blood` | Length-prefixed message frames, an incremental frame decoder, all 17 status codes, trailers, metadata rules, `grpc-timeout` values, method paths, and Timestamp/Duration shapes |
 | `main.blood` | Runnable example: parse a schema, encode a message, frame it, decode it back |
-| `tests.blood` | 111 tests built on published encoding vectors, including negative hardening tests |
+| `http2.blood` | HTTP/2 framing (RFC 9113): client preface, SETTINGS, HEADERS/CONTINUATION, DATA, WINDOW_UPDATE flow control, PING, GOAWAY, RST_STREAM, stream state machine; HPACK (RFC 7541) encoder/decoder with dynamic table and Huffman; gRPC request/response/trailer header builders |
+| `tests.blood` | 130 tests built on published encoding vectors (protobuf guide, RFC 7541 Appendix C), including negative hardening and adversarial framing tests |
 
 ## Install
 
@@ -408,19 +411,33 @@ than being masked or dropped.
 
 ## Transport scope
 
-This package works at the message layer, and the boundary is deliberate.
-It encodes and decodes the length-prefixed frames that travel inside
-HTTP/2 DATA frames, and it builds and parses the header and trailer
-values gRPC defines. It does not open sockets and does not implement
-HTTP/2 itself: header compression (HPACK), stream multiplexing, flow
-control, and TLS/ALPN negotiation belong to the transport you pair it
-with, whether that is an HTTP/2 stack, an in-process channel, or a test
-harness moving frames and header pairs. The compression flag in each
-frame is carried faithfully; compressing or decompressing the payload
-itself (gzip and friends, negotiated through `grpc-encoding` metadata)
-is likewise the caller's step. There is no code generator: the schema
-AST and dispatch table are the surface a generator or a hand-written
-dispatcher builds on.
+The package covers the message layer (`grpc.blood`) and the HTTP/2
+byte layer (`http2.blood`): client connection preface, SETTINGS
+(including ACK and initial-window deltas), HEADERS with CONTINUATION
+reassembly under byte/frame caps, HPACK encoding and decoding with
+the dynamic table and Huffman strings, DATA under connection and
+stream flow-control windows, WINDOW_UPDATE, PING, GOAWAY, and
+RST_STREAM, with a per-stream state machine and fail-closed framing
+errors (wrong stream parity or reuse, oversized frames, pseudo-header
+violations, connection-specific fields, CONTINUATION floods, DATA
+past the window). A framing error poisons the connection: the caller
+sends GOAWAY with `last_error_code()` and closes. Server push is
+refused (`SETTINGS_ENABLE_PUSH` 0, `PUSH_PROMISE` is a connection
+error), and streams past `SETTINGS_MAX_CONCURRENT_STREAMS` are refused
+with `RST_STREAM`/`REFUSED_STREAM` after their header block is decoded
+so HPACK state stays in sync.
+
+What it does not do: open sockets, or TLS/ALPN negotiation. The
+package declares `caps: []`; the caller owns the TCP/TLS stream (h2c
+prior-knowledge, or TLS with ALPN `h2` from the caller TLS stack) and
+pumps bytes: `initial_bytes()` first, then `receive()` for inbound
+bytes (draining `take_pending()` for generated SETTINGS/PING ACKs),
+and `send_headers()` / `send_data()` / `send_grpc_message()` /
+`replenish_recv()` for outbound bytes. Payload compression (gzip and
+friends, negotiated through `grpc-encoding`) is likewise the caller
+step; the frame compression flag is carried faithfully. There is no
+code generator: the schema AST and dispatch table are the surface a
+generator or a hand-written dispatcher builds on.
 
 That boundary comes with a normative integration contract, because a
 naive integration is an open service. Before dispatch, the caller
@@ -435,20 +452,19 @@ only for a negotiated encoding (`check_frame_compression_from_metadata`), cap th
 decompressed size at the message limit chunk by chunk with the
 ratio bound (`DecompressionCap.default` / `for_frame`, not only the
 post-hoc `check_decompressed_size`), bound the whole stream (the
-frame decoders' built-in aggregate budget, or `StreamBudget` for a
-hand-rolled loop, charging decompressed sizes); charge inbound
-DATA against a `FlowControlWindow` before buffering and replenish
-only after the handler consumes it; budget client retries with
-`RetryBudget` (idempotent methods only); do not register server
-reflection or channelz in production, or gate them behind an admin
-scope; and
-require TLS for every non-loopback peer (`require_tls`).
+frame decoders built-in aggregate budget, or `StreamBudget` for a
+hand-rolled loop, charging decompressed sizes); replenish receive
+credit with `replenish_recv` only after the handler consumes DATA;
+budget client retries with `RetryBudget` (idempotent methods only);
+do not register server reflection or channelz in production, or gate
+them behind an admin scope; and require TLS for every non-loopback
+peer (`require_tls`).
 
 ## Development
 
 ```bash
 blood check
-blood test    # 104 tests, vectors from the protobuf encoding guide
+blood test    # 130 tests, protobuf + RFC 7541 Appendix C vectors
 cd examples && blood run     # example program
 ```
 

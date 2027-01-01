@@ -5,6 +5,27 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+### Added
+
+- HTTP/2 transport framing (`http2.blood`, RFC 9113 + RFC 7541
+  HPACK): client connection preface, SETTINGS/ACK with value
+  validation and initial-window deltas, HEADERS/CONTINUATION
+  reassembly under header-block byte/frame caps, HPACK encoder and
+  decoder with dynamic table (eviction, size updates) and Huffman
+  strings, DATA under connection+stream flow-control windows,
+  WINDOW_UPDATE, PING, GOAWAY, RST_STREAM, per-stream state machine,
+  pseudo-header and connection-specific-field validation, and
+  gRPC request/response/trailer/trailers-only header builders with
+  `send_grpc_message` carrying length-prefixed messages in DATA.
+  Framing errors are fail-closed and poison the connection; server
+  push is refused; streams past the advertised concurrency limit get
+  `REFUSED_STREAM`. Sockets and TLS/ALPN remain the caller step
+  (`caps: []` unchanged). Interop was verified in-process against
+  the Python `h2`/`hpack` stack in both directions (client and
+  server), and HPACK against the RFC 7541 Appendix C examples.
+  Test suite grows from 111 to 130.
+
+
 ### Security
 
 - Hardening (audit tickets BLOODSTACK-GRPC-01..06 + Rumi P2):

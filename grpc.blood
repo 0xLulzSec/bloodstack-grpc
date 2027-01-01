@@ -3,17 +3,16 @@ namespace bloodstack_grpc
 // gRPC message framing, status codes, trailers, metadata rules, timeout
 // header values, and method paths.
 //
-// Transport scope, stated plainly: this package works at the message layer.
-// It encodes and decodes the 5-byte length-prefixed frames that travel
-// inside HTTP/2 DATA frames, and it builds and parses the header/trailer
-// values gRPC defines. It does not open sockets and does not implement
-// HTTP/2 itself: no HPACK header compression, no stream multiplexing, no
-// flow control, no TLS or ALPN negotiation. Pair it with an HTTP/2
-// transport (or an in-process channel, or a test harness) that moves
-// frames and header pairs; this package supplies everything above that
-// line. The compression flag in each frame is carried faithfully, while
-// compressing or decompressing the payload itself (gzip and friends) is
-// the caller's step, negotiated through grpc-encoding metadata.
+// Transport scope, stated plainly: this file is the gRPC message
+// layer (length-prefixed frames, status, metadata, timeouts), and
+// http2.blood beside it is the HTTP/2 byte layer (RFC 9113 framing,
+// HPACK, flow control, stream state) that carries those messages.
+// Neither opens sockets or does TLS/ALPN: the package declares
+// caps: [] and stays that way, so the caller owns the TCP/TLS stream
+// and pumps bytes through H2Connection. The compression flag in each
+// message frame is carried faithfully, while compressing or
+// decompressing the payload itself (gzip and friends) is the
+// caller step, negotiated through grpc-encoding metadata.
 
 pub const DEFAULT_MAX_MESSAGE_BYTES: u64 = 4194304
 pub const GRPC_CONTENT_TYPE: str = "application/grpc"

@@ -3754,3 +3754,993 @@ test "hardening rumi-p2: varint overflow on every decode path" {
         .Err(_) => assert false,
     }
 }
+
+// ---------- HTTP/2 + HPACK (RFC 9113 / RFC 7541) ----------
+// HPACK vectors are the worked examples of RFC 7541 Appendix C,
+// transcribed as hex; framing fixtures are hand-built frame bytes.
+
+fn h2_cat(a: Vec<u8>, b: Vec<u8>) -> Vec<u8> {
+    let out = a.clone()
+    for x in b { out.push(x) }
+    out
+}
+
+fn h2_frame_hex(frame_type: u64, flags: u64, sid: u64, payload_hex: str) -> Vec<u8> {
+    match encode_h2_frame_checked(frame_type, flags, sid,
+            bytes_of(payload_hex)) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<u8>(),
+    }
+}
+
+fn h2_server_ready() -> H2Connection {
+    let c = H2Connection.server()
+    let hello = h2_cat(h2_client_preface(),
+        h2_frame_hex(H2_FRAME_SETTINGS, 0, 0, ""))
+    match c.receive(hello) {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    let _ = c.take_pending()
+    c
+}
+
+fn h2_client_ready() -> H2Connection {
+    let c = H2Connection.client()
+    match c.receive(h2_frame_hex(H2_FRAME_SETTINGS, 0, 0, "")) {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    let _ = c.take_pending()
+    c
+}
+
+fn h2_count(events: Vec<H2Event>, want: u64) -> u64 {
+    // want: 0 Settings, 1 SettingsAck, 2 Headers, 3 Trailers, 4 Data,
+    // 5 Ping, 6 PingAck, 7 Goaway, 8 RstStream, 9 WindowUpdate,
+    // 10 StreamRefused
+    loop (i: u64 = 0, n: u64 = 0) {
+        if i >= events.len() {
+            break n
+        } else {
+            let got = match events[i].kind {
+                .Settings => 0,
+                .SettingsAck => 1,
+                .Headers => 2,
+                .Trailers => 3,
+                .Data => 4,
+                .Ping => 5,
+                .PingAck => 6,
+                .Goaway => 7,
+                .RstStream => 8,
+                .WindowUpdate => 9,
+                .StreamRefused => 10,
+            }
+            continue(i + 1, if got == want { n + 1 } else { n })
+        }
+    }
+}
+
+fn h2_pairs_eq(a: Vec<(str, str)>, b: Vec<(str, str)>) -> bool {
+    if a.len() != b.len() {
+        false
+    } else {
+        loop (i: u64 = 0) {
+            if i >= a.len() {
+                break true
+            } else if a[i].0 == b[i].0 && a[i].1 == b[i].1 {
+                continue(i + 1)
+            } else {
+                break false
+            }
+        }
+    }
+}
+
+fn h2_decode_ok(mut d: HpackDecoder, hex: str) -> Vec<(str, str)> {
+    match d.decode(bytes_of(hex)) {
+        .Ok(v) => v,
+        .Err(m) => {
+            assert m == "unexpected hpack error"
+            Vec.new<(str, str)>()
+        },
+    }
+}
+
+test "hpack rfc7541 appendix c.3 requests without huffman" {
+    let d = HpackDecoder.new()
+    let first = h2_decode_ok(mut d,
+        "828684410f7777772e6578616d706c652e636f6d")
+    assert first.len() == 4
+    assert first[0].0 == ":method" && first[0].1 == "GET"
+    assert first[3].0 == ":authority" && first[3].1 == "www.example.com"
+    assert d.table_bytes() == 57
+    let second = h2_decode_ok(mut d, "828684be58086e6f2d6361636865")
+    assert second.len() == 5
+    assert second[4].0 == "cache-control" && second[4].1 == "no-cache"
+    assert d.table_bytes() == 110
+    let third = h2_decode_ok(mut d,
+        "828785bf400a637573746f6d2d6b65790c637573746f6d2d76616c7565")
+    assert third.len() == 5
+    assert third[1].1 == "https" && third[2].1 == "/index.html"
+    assert third[4].0 == "custom-key" && third[4].1 == "custom-value"
+    assert d.table_bytes() == 164
+    assert d.table_entries() == 3
+    d.close()
+}
+
+test "hpack rfc7541 appendix c.4 requests with huffman" {
+    let d = HpackDecoder.new()
+    let first = h2_decode_ok(mut d, "828684418cf1e3c2e5f23a6ba0ab90f4ff")
+    assert first.len() == 4 && first[3].1 == "www.example.com"
+    let second = h2_decode_ok(mut d, "828684be5886a8eb10649cbf")
+    assert second.len() == 5 && second[4].1 == "no-cache"
+    let third = h2_decode_ok(mut d,
+        "828785bf408825a849e95ba97d7f8925a849e95bb8e8b4bf")
+    assert third.len() == 5
+    assert third[4].0 == "custom-key" && third[4].1 == "custom-value"
+    assert d.table_bytes() == 164
+    d.close()
+}
+
+test "hpack rfc7541 appendix c.5 responses with eviction" {
+    let d = HpackDecoder.with_table_size(256)
+    let first = h2_decode_ok(mut d,
+        "4803333032580770726976617465611d4d6f6e2c203231204f637420323031332032303a31333a323120474d546e1768747470733a2f2f7777772e6578616d706c652e636f6d")
+    assert first.len() == 4
+    assert first[0].0 == ":status" && first[0].1 == "302"
+    assert first[3].0 == "location"
+    assert d.table_bytes() == 222
+    let second = h2_decode_ok(mut d, "4803333037c1c0bf")
+    assert second.len() == 4 && second[0].1 == "307"
+    assert second[1].1 == "private"
+    assert d.table_bytes() == 222
+    let third = h2_decode_ok(mut d,
+        "88c1611d4d6f6e2c203231204f637420323031332032303a31333a323220474d54c05a04677a69707738666f6f3d4153444a4b48514b425a584f5157454f50495541585157454f49553b206d61782d6167653d333630303b2076657273696f6e3d31")
+    assert third.len() == 6
+    assert third[0].1 == "200" && third[4].0 == "content-encoding"
+    assert third[5].0 == "set-cookie"
+    assert d.table_bytes() == 215
+    assert d.table_entries() == 3
+    d.close()
+}
+
+test "hpack rfc7541 appendix c.6.1 huffman response" {
+    let d = HpackDecoder.with_table_size(256)
+    let first = h2_decode_ok(mut d,
+        "488264025885aec3771a4b6196d07abe941054d444a8200595040b8166e082a62d1bff6e919d29ad171863c78f0b97c8e9ae82ae43d3")
+    assert first.len() == 4
+    assert first[0].1 == "302" && first[1].1 == "private"
+    assert first[2].1 == "Mon, 21 Oct 2013 20:13:21 GMT"
+    assert first[3].1 == "https://www.example.com"
+    assert d.table_bytes() == 222
+    d.close()
+}
+
+test "hpack rfc7541 appendix c.2 literal forms" {
+    let d = HpackDecoder.new()
+    let a = h2_decode_ok(mut d,
+        "400a637573746f6d2d6b65790d637573746f6d2d686561646572")
+    assert a[0].0 == "custom-key" && a[0].1 == "custom-header"
+    assert d.table_entries() == 1
+    let b = h2_decode_ok(mut d, "040c2f73616d706c652f70617468")
+    assert b[0].0 == ":path" && b[0].1 == "/sample/path"
+    assert d.table_entries() == 1
+    let c = h2_decode_ok(mut d, "100870617373776f726406736563726574")
+    assert c[0].0 == "password" && c[0].1 == "secret"
+    assert d.table_entries() == 1
+    let e = h2_decode_ok(mut d, "82")
+    assert e[0].0 == ":method" && e[0].1 == "GET"
+    d.close()
+}
+
+test "hpack encoder round trip and dynamic table" {
+    let enc = HpackEncoder.new()
+    let dec = HpackDecoder.new()
+    let fields = Vec.new<(str, str)>()
+    fields.push((":method", "POST"))
+    fields.push((":scheme", "https"))
+    fields.push((":path", "/pkg.Svc/Call"))
+    fields.push((":authority", "example.com"))
+    fields.push(("content-type", "application/grpc"))
+    fields.push(("te", "trailers"))
+    fields.push(("x-request-id", "abc-123"))
+    let block1 = match enc.encode(fields.clone()) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<u8>(),
+    }
+    assert !block1.is_empty()
+    match dec.decode(block1) {
+        .Ok(v) => assert h2_pairs_eq(v, fields),
+        .Err(_) => assert false,
+    }
+    // Second identical block is mostly indexed references.
+    let block2 = match enc.encode(fields.clone()) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<u8>(),
+    }
+    assert block2.len() < block1.len()
+    match dec.decode(block2) {
+        .Ok(v) => assert h2_pairs_eq(v, fields),
+        .Err(_) => assert false,
+    }
+    assert enc.table_entries() == dec.table_entries()
+    // Sensitive fields are never indexed on either side.
+    let secret = Vec.new<(str, str)>()
+    secret.push(("authorization", "Bearer hunter2"))
+    let before = enc.table_entries()
+    let block3 = match enc.encode(secret) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<u8>(),
+    }
+    assert enc.table_entries() == before
+    assert block3[0] & 240 == 16
+    match dec.decode(block3) {
+        .Ok(v) => assert v[0].1 == "Bearer hunter2",
+        .Err(_) => assert false,
+    }
+    assert dec.table_entries() == before
+    // A peer table-size cut is announced at the next block start.
+    enc.set_max_table_size(0)
+    let block4 = match enc.encode(fields.clone()) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<u8>(),
+    }
+    assert block4[0] == 32
+    match dec.decode(block4) {
+        .Ok(v) => assert h2_pairs_eq(v, fields),
+        .Err(_) => assert false,
+    }
+    assert dec.table_entries() == 0
+    enc.close()
+    dec.close()
+}
+
+test "hpack adversarial blocks fail closed and poison" {
+    // index 0, index past table, size update after a field, size
+    // update above the advertised limit, truncated string, integer
+    // overflow, invalid UTF-8, huffman EOS, bad huffman padding.
+    let bad = Vec.new<str>()
+    bad.push("80")
+    bad.push("be")
+    bad.push("8220")
+    bad.push("3fe21f")
+    bad.push("400a6375")
+    bad.push("ffffffffffffffffffff")
+    bad.push("10016101ff")
+    bad.push("10016184ffffffff")
+    bad.push("1001618118")
+    bad.push("40")
+    for i in 0..bad.len() {
+        let d = HpackDecoder.new()
+        assert err_text(d.decode(bytes_of(bad[i]))) != "OK"
+        // Poisoned: even a valid block is refused afterwards.
+        assert err_text(d.decode(bytes_of("82"))) != "OK"
+        d.close()
+    }
+    // Valid huffman padding twin of the bad-padding case.
+    let d = HpackDecoder.new()
+    let ok = h2_decode_ok(mut d, "100161811f")
+    assert ok[0].0 == "a" && ok[0].1 == "a"
+    d.close()
+    // Encoder refuses uppercase names and CRLF values.
+    let enc = HpackEncoder.new()
+    let upper = Vec.new<(str, str)>()
+    upper.push(("X-Test", "v"))
+    assert err_text(enc.encode(upper)) != "OK"
+    let crlf = Vec.new<(str, str)>()
+    crlf.push(("x-test", "a\r\nb"))
+    assert err_text(enc.encode(crlf)) != "OK"
+    enc.close()
+}
+
+test "http2 frame codec and control frames" {
+    let frame = match encode_h2_frame_checked(H2_FRAME_DATA, 1, 3,
+            bytes_of("010203")) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<u8>(),
+    }
+    assert hex_of(frame) == "000003000100000003010203"
+    match decode_h2_frame(frame, 16384) {
+        .Ok((f, used)) => {
+            assert used == 12 && f.stream_id == 3 && f.flags == 1
+            assert hex_of(f.payload) == "010203"
+        },
+        .Err(_) => assert false,
+    }
+    // Declared length above the cap is refused from the header alone.
+    assert err_text(decode_h2_frame(bytes_of("010000000000000001"),
+        16384)) != "OK"
+    // Truncated payload and header.
+    assert err_text(decode_h2_frame(bytes_of("00000300010000000301"),
+        16384)) != "OK"
+    assert err_text(decode_h2_frame(bytes_of("0000"), 16384)) != "OK"
+    // Reserved stream-id bit is masked on receipt, refused on send.
+    match decode_h2_frame(bytes_of("000000000180000003"), 16384) {
+        .Ok((f, _)) => assert f.stream_id == 3,
+        .Err(_) => assert false,
+    }
+    assert err_text(encode_h2_frame_checked(0, 0, 2147483648,
+        Vec.new<u8>())) != "OK"
+    assert hex_of(encode_h2_settings_ack()) == "000000040100000000"
+    assert err_text(encode_h2_window_update_frame(0, 0)) != "OK"
+    assert err_text(encode_h2_ping_frame(false, bytes_of("00"))) != "OK"
+    match encode_h2_goaway_frame(7, 2, bytes_of("626965")) {
+        .Ok(v) => {
+            match decode_h2_frame(v, 16384) {
+                .Ok((f, _)) => {
+                    match decode_h2_goaway_payload(f.payload) {
+                        .Ok((last, code, debug)) => {
+                            assert last == 7 && code == 2
+                            assert hex_of(debug) == "626965"
+                        },
+                        .Err(_) => assert false,
+                    }
+                },
+                .Err(_) => assert false,
+            }
+        },
+        .Err(_) => assert false,
+    }
+    assert err_text(decode_h2_settings_payload(bytes_of("0001"))) != "OK"
+}
+
+test "http2 grpc unary call client to server in process" {
+    let client = H2Connection.client()
+    let server = H2Connection.server()
+    match server.receive(client.initial_bytes()) {
+        .Ok(events) => assert h2_count(events, 0) == 1,
+        .Err(_) => assert false,
+    }
+    match client.receive(server.initial_bytes()) {
+        .Ok(events) => assert h2_count(events, 0) == 1,
+        .Err(_) => assert false,
+    }
+    // SETTINGS ACKs cross.
+    match client.receive(server.take_pending()) {
+        .Ok(events) => assert h2_count(events, 1) == 1,
+        .Err(_) => assert false,
+    }
+    match server.receive(client.take_pending()) {
+        .Ok(events) => assert h2_count(events, 1) == 1,
+        .Err(_) => assert false,
+    }
+    let sid = match client.open_stream() {
+        .Ok(v) => v,
+        .Err(_) => 0,
+    }
+    assert sid == 1
+    let metadata = Vec.new<(str, str)>()
+    metadata.push(("x-request-id", "r-1"))
+    let headers = match h2_grpc_request_headers("https",
+            "example.com", "/pkg.Svc/Call", metadata) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<(str, str)>(),
+    }
+    let wire = match client.send_headers(sid, headers, false) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<u8>(),
+    }
+    let body = match client.send_grpc_message(sid, bytes_of("0a03616263"),
+            false, true) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<u8>(),
+    }
+    match server.receive(h2_cat(wire, body)) {
+        .Ok(events) => {
+            assert h2_count(events, 2) == 1
+            assert h2_count(events, 4) == 1
+            assert header_value(events[0].headers.clone(), ":path")
+                == .Some("/pkg.Svc/Call")
+            assert header_value(events[0].headers.clone(),
+                "content-type") == .Some("application/grpc")
+            assert events[1].end_stream
+            match decode_frame(events[1].data.clone()) {
+                .Ok((f, _)) => assert hex_of(f.payload) == "0a03616263",
+                .Err(_) => assert false,
+            }
+        },
+        .Err(_) => assert false,
+    }
+    assert server.stream_state(sid) == H2_STREAM_HALF_CLOSED_REMOTE
+    let empty = Vec.new<(str, str)>()
+    let resp_headers = match h2_grpc_response_headers(empty.clone()) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<(str, str)>(),
+    }
+    let wire2 = match server.send_headers(sid, resp_headers, false) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<u8>(),
+    }
+    let body2 = match server.send_grpc_message(sid, bytes_of("0a0178"),
+            false, false) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<u8>(),
+    }
+    let trailers = match h2_grpc_trailers(GrpcStatus.ok(), empty) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<(str, str)>(),
+    }
+    let wire3 = match server.send_headers(sid, trailers, true) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<u8>(),
+    }
+    match client.receive(h2_cat(h2_cat(wire2, body2), wire3)) {
+        .Ok(events) => {
+            assert h2_count(events, 2) == 1
+            assert h2_count(events, 4) == 1
+            assert h2_count(events, 3) == 1
+            assert header_value(events[0].headers.clone(), ":status")
+                == .Some("200")
+            match parse_status(events[2].headers.clone()) {
+                .Ok(status) => assert status.is_ok(),
+                .Err(_) => assert false,
+            }
+        },
+        .Err(_) => assert false,
+    }
+    assert client.stream_state(sid) == H2_STREAM_CLOSED
+    assert server.stream_state(sid) == H2_STREAM_CLOSED
+    client.close()
+    server.close()
+}
+
+test "http2 trailers only error response" {
+    let client = h2_client_ready()
+    let sid = match client.open_stream() {
+        .Ok(v) => v,
+        .Err(_) => 0,
+    }
+    let metadata = Vec.new<(str, str)>()
+    let headers = match h2_grpc_request_headers("https", "h",
+            "/p.S/M", metadata.clone()) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<(str, str)>(),
+    }
+    match client.send_headers(sid, headers, true) {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    // Hand-built server reply via a real server connection is the
+    // unary test; here feed the block through HPACK + HEADERS frame.
+    let enc = HpackEncoder.new()
+    let block_fields = match h2_grpc_trailers_only_headers(
+            GrpcStatus.new(.NotFound, "no such method"), metadata) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<(str, str)>(),
+    }
+    let block = match enc.encode(block_fields) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<u8>(),
+    }
+    let frame = match encode_h2_frame_checked(H2_FRAME_HEADERS,
+            H2_FLAG_END_HEADERS | H2_FLAG_END_STREAM, sid, block) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<u8>(),
+    }
+    match client.receive(frame) {
+        .Ok(events) => {
+            assert h2_count(events, 2) == 1
+            assert events[0].end_stream
+            assert is_trailers_only(events[0].headers.clone())
+            match parse_status(events[0].headers.clone()) {
+                .Ok(status) => {
+                    assert status_number(status.code) == 5
+                    assert status.message == "no such method"
+                },
+                .Err(_) => assert false,
+            }
+        },
+        .Err(_) => assert false,
+    }
+    enc.close()
+    client.close()
+}
+
+test "http2 flow control windows enforced both ways" {
+    // Outbound: 65536 bytes do not fit the initial window, 65535 do,
+    // and then the window is empty until WINDOW_UPDATE arrives.
+    let client = h2_client_ready()
+    let sid = match client.open_stream() {
+        .Ok(v) => v,
+        .Err(_) => 0,
+    }
+    let metadata = Vec.new<(str, str)>()
+    let headers = match h2_grpc_request_headers("https", "h",
+            "/p.S/M", metadata) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<(str, str)>(),
+    }
+    match client.send_headers(sid, headers, false) {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    let big = Vec.new<u8>()
+    for i in 0..65536 { big.push(0) }
+    assert err_text(client.send_data(sid, big, false)) != "OK"
+    let exact = Vec.new<u8>()
+    for i in 0..65535 { exact.push(0) }
+    match client.send_data(sid, exact, false) {
+        .Ok(wire) => assert wire.len() > 65535,
+        .Err(_) => assert false,
+    }
+    assert err_text(client.send_data(sid, bytes_of("00"), false)) != "OK"
+    // Credit for connection + stream reopens sending.
+    let credit = h2_cat(h2_frame_hex(H2_FRAME_WINDOW_UPDATE, 0, 0,
+            "00010000"),
+        h2_frame_hex(H2_FRAME_WINDOW_UPDATE, 0, sid, "00010000"))
+    match client.receive(credit) {
+        .Ok(events) => assert h2_count(events, 9) == 2,
+        .Err(_) => assert false,
+    }
+    match client.send_data(sid, bytes_of("00"), true) {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    // Zero increment and window overflow are connection errors.
+    let c2 = h2_client_ready()
+    assert err_text(c2.receive(h2_frame_hex(H2_FRAME_WINDOW_UPDATE, 0,
+        0, "00000000"))) != "OK"
+    assert c2.is_poisoned()
+    c2.close()
+    let c3 = h2_client_ready()
+    assert err_text(c3.receive(h2_frame_hex(H2_FRAME_WINDOW_UPDATE, 0,
+        0, "7fffffff"))) != "OK"
+    assert c3.last_error_code() == H2_ERR_FLOW_CONTROL_ERROR
+    c3.close()
+    client.close()
+    // Inbound: DATA beyond the advertised window poisons.
+    let server = h2_server_ready()
+    let req = h2_frame_hex(H2_FRAME_HEADERS,
+        H2_FLAG_END_HEADERS, 1, "8286844103616263")
+    match server.receive(req) {
+        .Ok(events) => assert h2_count(events, 2) == 1,
+        .Err(_) => assert false,
+    }
+    let chunk = Vec.new<u8>()
+    for i in 0..16384 { chunk.push(0) }
+    let data_frame = match encode_h2_frame_checked(H2_FRAME_DATA, 0, 1,
+            chunk) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<u8>(),
+    }
+    // 3 x 16384 = 49152 fits; the 4th crosses 65535.
+    for i in 0..3 {
+        match server.receive(data_frame.clone()) {
+            .Ok(events) => assert h2_count(events, 4) == 1,
+            .Err(_) => assert false,
+        }
+    }
+    assert err_text(server.receive(data_frame)) != "OK"
+    assert server.is_poisoned()
+    assert server.last_error_code() == H2_ERR_FLOW_CONTROL_ERROR
+    server.close()
+}
+
+test "http2 settings validation and window delta" {
+    // ENABLE_PUSH 2, MAX_FRAME_SIZE below the floor, and an initial
+    // window above 2^31-1 are refused; unknown ids are ignored.
+    let s1 = h2_server_ready()
+    assert err_text(s1.receive(h2_frame_hex(H2_FRAME_SETTINGS, 0, 0,
+        "000200000002"))) != "OK"
+    s1.close()
+    let s2 = h2_server_ready()
+    assert err_text(s2.receive(h2_frame_hex(H2_FRAME_SETTINGS, 0, 0,
+        "000500002710"))) != "OK"
+    s2.close()
+    let s3 = h2_server_ready()
+    assert err_text(s3.receive(h2_frame_hex(H2_FRAME_SETTINGS, 0, 0,
+        "000480000000"))) != "OK"
+    assert s3.last_error_code() == H2_ERR_FLOW_CONTROL_ERROR
+    s3.close()
+    let s4 = h2_server_ready()
+    match s4.receive(h2_frame_hex(H2_FRAME_SETTINGS, 0, 0,
+            "63ff00000001")) {
+        .Ok(events) => assert h2_count(events, 0) == 1,
+        .Err(_) => assert false,
+    }
+    s4.close()
+    // Raising INITIAL_WINDOW_SIZE grows existing stream windows.
+    let client = h2_client_ready()
+    let sid = match client.open_stream() {
+        .Ok(v) => v,
+        .Err(_) => 0,
+    }
+    let metadata = Vec.new<(str, str)>()
+    let headers = match h2_grpc_request_headers("https", "h",
+            "/p.S/M", metadata) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<(str, str)>(),
+    }
+    match client.send_headers(sid, headers, false) {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    let big = Vec.new<u8>()
+    for i in 0..65536 { big.push(0) }
+    assert err_text(client.send_data(sid, big.clone(), false)) != "OK"
+    // INITIAL_WINDOW_SIZE = 131070, plus connection credit.
+    match client.receive(h2_cat(
+            h2_frame_hex(H2_FRAME_SETTINGS, 0, 0, "00040001fffe"),
+            h2_frame_hex(H2_FRAME_WINDOW_UPDATE, 0, 0, "00010000"))) {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    match client.send_data(sid, big, true) {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    client.close()
+}
+
+test "http2 framing errors fail closed" {
+    // Bad preface.
+    let a = H2Connection.server()
+    assert err_text(a.receive(bytes_of(
+        "474554202f20485454502f312e310d0a0d0a"))) != "OK"
+    assert a.is_poisoned()
+    a.close()
+    // First frame after preface is not SETTINGS.
+    let b = H2Connection.server()
+    let ping_first = h2_cat(h2_client_preface(),
+        h2_frame_hex(H2_FRAME_PING, 0, 0, "0102030405060708"))
+    assert err_text(b.receive(ping_first)) != "OK"
+    b.close()
+    // SETTINGS on a stream, SETTINGS ACK with payload, short PING,
+    // DATA/HEADERS on stream 0, lone CONTINUATION, PUSH_PROMISE,
+    // RST/WINDOW_UPDATE for idle streams, oversized frame.
+    let cases = Vec.new<Vec<u8>>()
+    cases.push(h2_frame_hex(H2_FRAME_SETTINGS, 0, 1, ""))
+    cases.push(h2_frame_hex(H2_FRAME_SETTINGS, 1, 0, "00"))
+    cases.push(h2_frame_hex(H2_FRAME_PING, 0, 0, "01020304050607"))
+    cases.push(h2_frame_hex(H2_FRAME_DATA, 0, 0, "00"))
+    cases.push(h2_frame_hex(H2_FRAME_HEADERS, 4, 0, "82"))
+    cases.push(h2_frame_hex(H2_FRAME_CONTINUATION, 4, 1, "82"))
+    cases.push(h2_frame_hex(H2_FRAME_PUSH_PROMISE, 4, 1,
+        "0000000382"))
+    cases.push(h2_frame_hex(H2_FRAME_RST_STREAM, 0, 1, "00000008"))
+    cases.push(h2_frame_hex(H2_FRAME_WINDOW_UPDATE, 0, 1, "00000001"))
+    cases.push(bytes_of("004001000000000001"))
+    for i in 0..cases.len() {
+        let c = h2_server_ready()
+        assert err_text(c.receive(cases[i].clone())) != "OK"
+        assert c.is_poisoned()
+        c.close()
+    }
+    // DATA before HEADERS, HEADERS with wrong parity, reused stream
+    // id, DATA after END_STREAM.
+    let d = h2_server_ready()
+    assert err_text(d.receive(h2_frame_hex(H2_FRAME_DATA, 0, 1,
+        "00"))) != "OK"
+    d.close()
+    let e = h2_server_ready()
+    assert err_text(e.receive(h2_frame_hex(H2_FRAME_HEADERS, 4, 2,
+        "8286844103616263"))) != "OK"
+    e.close()
+    let f = h2_server_ready()
+    match f.receive(h2_frame_hex(H2_FRAME_HEADERS, 5, 3,
+            "8286844103616263")) {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    assert err_text(f.receive(h2_frame_hex(H2_FRAME_HEADERS, 4, 1,
+        "8286844103616263"))) != "OK"
+    f.close()
+    let g = h2_server_ready()
+    match g.receive(h2_frame_hex(H2_FRAME_HEADERS, 5, 1,
+            "8286844103616263")) {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    assert err_text(g.receive(h2_frame_hex(H2_FRAME_DATA, 0, 1,
+        "00"))) != "OK"
+    assert g.last_error_code() == H2_ERR_STREAM_CLOSED
+    g.close()
+}
+
+test "http2 header block continuation rules and caps" {
+    // Legit split block.
+    let a = h2_server_ready()
+    match a.receive(h2_frame_hex(H2_FRAME_HEADERS, 0, 1, "8286")) {
+        .Ok(events) => assert events.is_empty(),
+        .Err(_) => assert false,
+    }
+    match a.receive(h2_frame_hex(H2_FRAME_CONTINUATION,
+            H2_FLAG_END_HEADERS, 1, "844103616263")) {
+        .Ok(events) => {
+            assert h2_count(events, 2) == 1
+            assert header_value(events[0].headers.clone(),
+                ":authority") == .Some("abc")
+        },
+        .Err(_) => assert false,
+    }
+    a.close()
+    // Interleaved DATA inside a header block.
+    let b = h2_server_ready()
+    match b.receive(h2_frame_hex(H2_FRAME_HEADERS, 0, 1, "8286")) {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    assert err_text(b.receive(h2_frame_hex(H2_FRAME_DATA, 0, 1,
+        "00"))) != "OK"
+    b.close()
+    // CONTINUATION on the wrong stream.
+    let c = h2_server_ready()
+    match c.receive(h2_frame_hex(H2_FRAME_HEADERS, 0, 1, "8286")) {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    assert err_text(c.receive(h2_frame_hex(H2_FRAME_CONTINUATION, 4, 3,
+        "84"))) != "OK"
+    c.close()
+    // CONTINUATION flood: frame-count cap.
+    let d = h2_server_ready()
+    match d.receive(h2_frame_hex(H2_FRAME_HEADERS, 0, 1, "82")) {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    let mut_flood = loop (i: u64 = 0) {
+        if i >= 40 {
+            break "no error"
+        } else {
+            match d.receive(h2_frame_hex(H2_FRAME_CONTINUATION, 0, 1,
+                    "82")) {
+                .Ok(_) => continue(i + 1),
+                .Err(m) => break m,
+            }
+        }
+    }
+    assert mut_flood != "no error"
+    assert d.last_error_code() == H2_ERR_ENHANCE_YOUR_CALM
+    d.close()
+}
+
+test "http2 pseudo header and field validation" {
+    // Each block is a complete request header block on stream 1.
+    let blocks = Vec.new<str>()
+    blocks.push("8286") // missing :path
+    blocks.push("828286844103616263") // duplicate :method
+    blocks.push("1001610162828684") // pseudo after regular
+    blocks.push("828684410361626388") // :status in request (idx 8)
+    blocks.push("82868441036162631006582d546573740176") // uppercase name
+    blocks.push("8286844103616263100a636f6e6e656374696f6e0163") // connection: c (literal name via idx 0)
+    blocks.push("82868441036162631002746504677a6970") // te: gzip
+    blocks.push("82868441036162631006782d7465737404610d0a62") // CRLF value
+    blocks.push("8286844100") // empty :authority
+    for i in 0..blocks.len() {
+        let c = h2_server_ready()
+        let frame = h2_frame_hex(H2_FRAME_HEADERS,
+            H2_FLAG_END_HEADERS | H2_FLAG_END_STREAM, 1, blocks[i])
+        assert err_text(c.receive(frame)) != "OK"
+        assert c.is_poisoned()
+        c.close()
+    }
+    // Trailers carrying a pseudo-header, and trailers without
+    // END_STREAM.
+    let t = h2_server_ready()
+    match t.receive(h2_frame_hex(H2_FRAME_HEADERS,
+            H2_FLAG_END_HEADERS, 1, "8286844103616263")) {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    assert err_text(t.receive(h2_frame_hex(H2_FRAME_HEADERS,
+        H2_FLAG_END_HEADERS | H2_FLAG_END_STREAM, 1, "88"))) != "OK"
+    t.close()
+    let t2 = h2_server_ready()
+    match t2.receive(h2_frame_hex(H2_FRAME_HEADERS,
+            H2_FLAG_END_HEADERS, 1, "8286844103616263")) {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    assert err_text(t2.receive(h2_frame_hex(H2_FRAME_HEADERS,
+        H2_FLAG_END_HEADERS, 1,
+        "100b677270632d7374617475730130"))) != "OK"
+    t2.close()
+    // Response without :status, and :status 101, on the client.
+    let r = h2_client_ready()
+    let sid = match r.open_stream() {
+        .Ok(v) => v,
+        .Err(_) => 0,
+    }
+    let metadata = Vec.new<(str, str)>()
+    let headers = match h2_grpc_request_headers("https", "h",
+            "/p.S/M", metadata) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<(str, str)>(),
+    }
+    match r.send_headers(sid, headers, true) {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    assert err_text(r.receive(h2_frame_hex(H2_FRAME_HEADERS,
+        H2_FLAG_END_HEADERS, sid, "580770726976617465"))) != "OK"
+    r.close()
+}
+
+test "http2 ping goaway rst events and padding" {
+    let c = h2_server_ready()
+    match c.receive(h2_frame_hex(H2_FRAME_PING, 0, 0,
+            "0102030405060708")) {
+        .Ok(events) => {
+            assert h2_count(events, 5) == 1
+            assert hex_of(events[0].data.clone()) == "0102030405060708"
+        },
+        .Err(_) => assert false,
+    }
+    // PONG is queued with the same opaque bytes.
+    assert hex_of(c.take_pending())
+        == "0000080601000000000102030405060708"
+    match c.receive(h2_frame_hex(H2_FRAME_PING, 1, 0,
+            "0102030405060708")) {
+        .Ok(events) => assert h2_count(events, 6) == 1,
+        .Err(_) => assert false,
+    }
+    // Padded HEADERS with priority fields, then padded DATA.
+    // HEADERS flags PADDED|PRIORITY|END_HEADERS = 0x2c, pad 2,
+    // priority 00000003ff, block 8286844103616263, pad 0000.
+    match c.receive(h2_frame_hex(H2_FRAME_HEADERS, 44, 1,
+            "0200000003ff82868441036162630000")) {
+        .Ok(events) => assert h2_count(events, 2) == 1,
+        .Err(_) => assert false,
+    }
+    // DATA flags PADDED|END_STREAM, pad 3, content 0102, pad zeros.
+    match c.receive(h2_frame_hex(H2_FRAME_DATA, 9, 1, "030102000000")) {
+        .Ok(events) => {
+            assert h2_count(events, 4) == 1
+            assert hex_of(events[0].data.clone()) == "0102"
+            assert events[0].end_stream
+        },
+        .Err(_) => assert false,
+    }
+    // RST_STREAM closes the stream and reports the code.
+    match c.receive(h2_frame_hex(H2_FRAME_RST_STREAM, 0, 1,
+            "00000008")) {
+        .Ok(events) => {
+            assert h2_count(events, 8) == 1
+            assert events[0].error_code == 8
+        },
+        .Err(_) => assert false,
+    }
+    assert c.stream_state(1) == H2_STREAM_CLOSED
+    // GOAWAY reports last stream and code; debug bytes stay raw.
+    match c.receive(h2_frame_hex(H2_FRAME_GOAWAY, 0, 0,
+            "0000000100000002627965")) {
+        .Ok(events) => {
+            assert h2_count(events, 7) == 1
+            assert events[0].last_stream_id == 1
+            assert events[0].error_code == 2
+        },
+        .Err(_) => assert false,
+    }
+    c.close()
+    // Non-zero padding is framing ambiguity, refused.
+    let d = h2_server_ready()
+    match d.receive(h2_frame_hex(H2_FRAME_HEADERS,
+            H2_FLAG_END_HEADERS, 1, "8286844103616263")) {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    assert err_text(d.receive(h2_frame_hex(H2_FRAME_DATA, 8, 1,
+        "0201020001"))) != "OK"
+    d.close()
+    // Padding longer than the frame.
+    let e = h2_server_ready()
+    match e.receive(h2_frame_hex(H2_FRAME_HEADERS,
+            H2_FLAG_END_HEADERS, 1, "8286844103616263")) {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    assert err_text(e.receive(h2_frame_hex(H2_FRAME_DATA, 8, 1,
+        "050102"))) != "OK"
+    e.close()
+}
+
+test "http2 refused stream past max concurrent" {
+    let server = h2_server_ready()
+    let mut_refused = loop (i: u64 = 0, refused: u64 = 0) {
+        if i >= 129 {
+            break refused
+        } else {
+            let sid = 1 + i * 2
+            match server.receive(h2_frame_hex(H2_FRAME_HEADERS,
+                    H2_FLAG_END_HEADERS | H2_FLAG_END_STREAM, sid,
+                    "8286844103616263")) {
+                .Ok(events) => continue(i + 1,
+                    refused + h2_count(events, 10)),
+                .Err(_) => break 999,
+            }
+        }
+    }
+    // Streams end immediately, so concurrency never fills: all 129
+    // are accepted. The refusal path needs streams held open.
+    assert mut_refused == 1
+    server.close()
+    let server2 = h2_server_ready()
+    let refused2 = loop (i: u64 = 0, refused: u64 = 0) {
+        if i >= 129 {
+            break refused
+        } else {
+            let sid = 1 + i * 2
+            match server2.receive(h2_frame_hex(H2_FRAME_HEADERS,
+                    H2_FLAG_END_HEADERS, sid, "8286844103616263")) {
+                .Ok(events) => continue(i + 1,
+                    refused + h2_count(events, 10)),
+                .Err(_) => break 999,
+            }
+        }
+    }
+    assert refused2 == 1
+    assert server2.open_stream_count() == 128
+    // A REFUSED_STREAM reset was queued for stream 257.
+    let pending = server2.take_pending()
+    assert pending.len() == 13
+    server2.close()
+}
+
+test "http2 byte at a time feed and outbound continuation split" {
+    let client = H2Connection.client()
+    let server = H2Connection.server()
+    let sid = match client.open_stream() {
+        .Ok(v) => v,
+        .Err(_) => 0,
+    }
+    let fields = Vec.new<(str, str)>()
+    fields.push((":method", "POST"))
+    fields.push((":scheme", "https"))
+    fields.push((":path", "/p.S/M"))
+    fields.push((":authority", "h"))
+    let big_value = loop (i: u64 = 0, s: str = "") {
+        if i >= 30000 {
+            break s
+        } else {
+            continue(i + 1, "${s}a")
+        }
+    }
+    fields.push(("x-big", big_value))
+    // Client has not seen server SETTINGS yet: peer max frame is the
+    // 16384 default, so the block must split HEADERS+CONTINUATION.
+    let wire = match client.send_headers(sid, fields, true) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<u8>(),
+    }
+    assert wire.len() > 16384
+    let hello = client.initial_bytes()
+    let all = h2_cat(hello, wire)
+    let totals = loop (i: u64 = 0, headers: u64 = 0, settings: u64 = 0) {
+        if i >= all.len() {
+            break (headers, settings)
+        } else {
+            match server.receive(all.slice(i, i + 1)) {
+                .Ok(events) => continue(i + 1,
+                    headers + h2_count(events, 2),
+                    settings + h2_count(events, 0)),
+                .Err(_) => break (999, 999),
+            }
+        }
+    }
+    assert totals.0 == 1 && totals.1 == 1
+    client.close()
+    server.close()
+}
+
+test "grpc http2 header builders refuse smuggled metadata" {
+    let empty = Vec.new<(str, str)>()
+    let bad_ct = Vec.new<(str, str)>()
+    bad_ct.push(("content-type", "text/plain"))
+    assert err_text(h2_grpc_request_headers("https", "h", "/p.S/M",
+        bad_ct)) != "OK"
+    let bad_status = Vec.new<(str, str)>()
+    bad_status.push(("grpc-status", "0"))
+    assert err_text(h2_grpc_trailers(GrpcStatus.ok(), bad_status))
+        != "OK"
+    let pseudo = Vec.new<(str, str)>()
+    pseudo.push((":path", "/evil"))
+    assert err_text(h2_grpc_request_headers("https", "h", "/p.S/M",
+        pseudo)) != "OK"
+    assert err_text(h2_grpc_request_headers("ftp", "h", "/p.S/M",
+        empty.clone())) != "OK"
+    assert err_text(h2_grpc_request_headers("https", "", "/p.S/M",
+        empty.clone())) != "OK"
+    assert err_text(h2_grpc_request_headers("https", "h", "no-slash",
+        empty)) != "OK"
+}
