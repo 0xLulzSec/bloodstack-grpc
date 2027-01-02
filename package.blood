@@ -1,7 +1,7 @@
 /// Protocol Buffers wire format, .proto schema parsing, and gRPC message framing, status codes, and metadata in pure Blood.
 Package {
     name: "bloodstack_grpc"
-    version: "0.1.2"
+    version: "0.1.3"
     caps: []
     deps: []
 }
