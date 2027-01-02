@@ -17,11 +17,11 @@ every call.
 | `grpc.blood` | Length-prefixed message frames, an incremental frame decoder, all 17 status codes, trailers, metadata rules, `grpc-timeout` values, method paths, and Timestamp/Duration shapes |
 | `main.blood` | Runnable example: parse a schema, encode a message, frame it, decode it back |
 | `http2.blood` | HTTP/2 framing (RFC 9113): client preface, SETTINGS, HEADERS/CONTINUATION, DATA, WINDOW_UPDATE flow control, PING, GOAWAY, RST_STREAM, stream state machine; HPACK (RFC 7541) encoder/decoder with dynamic table and Huffman; gRPC request/response/trailer header builders |
-| `tests.blood` | 130 tests built on published encoding vectors (protobuf guide, RFC 7541 Appendix C), including negative hardening and adversarial framing tests |
+| `tests.blood` | 135 tests built on published encoding vectors (protobuf guide, RFC 7541 Appendix C), including negative hardening and adversarial framing tests |
 
 ## Install
 
-No release tag exists yet for this package (local development version 0.1.0), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project and vendor it as shown below.
+No release tag exists yet for this package (local development version 0.1.2), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project and vendor it as shown below.
 
 Vendor the package next to your app and declare both in a workspace.
 In `workspace.blood` at the common root:
@@ -29,7 +29,7 @@ In `workspace.blood` at the common root:
 ```blood
 Workspace {
     members: ["app", "bloodstack-grpc"]
-    toolchain: "0.0.28"
+    toolchain: "0.0.29"
 }
 ```
 
@@ -243,7 +243,10 @@ than being masked or dropped.
   default to raise explicitly (`with_budget`), not an opt-in to
   remember. All three decoders are linear types: they cannot be
   cloned (a pre-poison clone would resync after the original
-  poisons) and are consumed with `close()`.
+  poisons) and are consumed with `finish()` -- Ok only on a clean
+  end (drained, unpoisoned, and for gRPC-Web the trailer frame
+  delivered; a whole-body `decode_grpc_web_frames` likewise refuses
+  a body with no trailer) -- or `close()` to abandon.
 - **Status.** All 17 codes with numbers and names both ways
   (`status_number`, `status_from_number`, `status_name`,
   `status_from_name`), `GrpcStatus`, trailer building and parsing
@@ -254,6 +257,9 @@ than being masked or dropped.
   code) maps to UNKNOWN with its message preserved, like reference
   clients (`status_from_number_or_unknown` is the same mapping for a
   bare number), while non-canonical spellings stay errors.
+  `grpc-status-details-bin`, when present, must be the single
+  canonical spelling carrying strict base64 within the value cap;
+  a plain/variant/duplicate/garbage details pair is refused.
   `http_status_to_grpc_status` applies the gRPC HTTP-to-status table
   (400 INTERNAL, 401 UNAUTHENTICATED, 403 PERMISSION_DENIED, 404
   UNIMPLEMENTED, 429/502/503/504 UNAVAILABLE, else UNKNOWN) to
@@ -294,7 +300,11 @@ than being masked or dropped.
   `proxy-authorization`, `connection`, `content-encoding`, the
   proxy-trust `forwarded` / `x-forwarded-*` / `x-real-ip` /
   method-override / original-url family, browser-owned `origin` /
-  `referer`, auth challenges, and the other
+  `referer`, auth challenges, the HTTP/2 pseudo-headers
+  (`:method` / `:path` / `:scheme` / `:authority` / `:status`), the
+  residual CDN client-ip / original-host spellings, `x-envoy-*`
+  mesh-internal keys, response/security headers (`access-control-*`,
+  `location`, `content-security-policy`, ...), and the other
   `is_transport_metadata_key` headers -- user metadata carrying them
   is header smuggling, e.g. a spoofed client IP for a downstream
   authz check), control bytes (CR/LF header injection), and
@@ -324,7 +334,15 @@ than being masked or dropped.
   every segment as a proto identifier, so spaces, `%2F`, `..`, and
   empty segments cannot reach a transport that normalises differently;
   `is_grpc_content_type` / `is_grpc_web_content_type` are exact
-  allowlists (`+proto`, `+json`, gRPC-Web text variants), not prefixes.
+  allowlists (`+proto`, `+json`, gRPC-Web text variants), not prefixes,
+  and never trim edge whitespace into acceptance;
+  `check_content_type_from_metadata` / `check_te_from_metadata` gate
+  the inbound block directly (exactly one canonical content-type for
+  the native or web allowlist; `te` absent or exactly one `trailers`),
+  refusing duplicates and variant spellings instead of first-wins.
+  Trace context (`traceparent`, `tracestate`, `x-b3-*`,
+  `x-amzn-trace-id`) may propagate once as user metadata, but
+  duplicates are two trace identities and are refused.
 - **Deadlines.** `grpc-timeout` encode/decode across all six units in
   strict canonical form, plus a `Deadline` type on the caller's
   monotonic microsecond clock: `Deadline.from_header` clamps a
@@ -464,11 +482,11 @@ peer (`require_tls`).
 
 ```bash
 blood check
-blood test    # 130 tests, protobuf + RFC 7541 Appendix C vectors
+blood test    # 135 tests, protobuf + RFC 7541 Appendix C vectors
 cd examples && blood run     # example program
 ```
 
-Requires Blood 0.0.28+. Blood is pre-alpha; APIs may change with the
+Requires Blood 0.0.29+. Blood is pre-alpha; APIs may change with the
 language.
 
 ## License

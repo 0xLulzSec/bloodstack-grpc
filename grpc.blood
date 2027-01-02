@@ -285,6 +285,24 @@ pub fn FrameDecoder.close(move d: FrameDecoder) {
     budget.close()
 }
 
+/// End of stream: Ok only when nothing is buffered and the decoder
+/// never poisoned. A truncated final frame, or a complete frame the
+/// caller never drained, is an error -- close() abandons silently,
+/// so without finish() a stream cut mid-message reads as a clean
+/// end. Consumes the decoder.
+pub fn FrameDecoder.finish(move d: FrameDecoder) -> Result<(), str> {
+    let poisoned = d.poisoned
+    let buffered = d.buffered()
+    d.close()
+    if poisoned {
+        .Err("frame decoder is poisoned by an earlier malformed frame; the stream did not end cleanly")
+    } else if buffered > 0 {
+        .Err("stream ended with ${buffered} buffered bytes (truncated or undrained frame); the stream did not end cleanly")
+    } else {
+        .Ok(())
+    }
+}
+
 /// Feed one stream chunk. Returns .Err (appending nothing) when the chunk
 /// would grow the buffer past the buffered-bytes cap: a peer that never
 /// completes a frame, or a caller that never drains, cannot grow memory
@@ -425,8 +443,11 @@ pub fn encode_grpc_web_trailer_frame_checked(payload: [u8],
     }
 }
 
-/// Decode a whole gRPC-Web body: data frames, then at most one
-/// trailer frame, which must be last. A frame after the trailer (a
+/// Decode a whole gRPC-Web body: data frames, then exactly one
+/// trailer frame, which must be last. A body with no trailer (empty,
+/// or data only) is truncated/status-less and refused, never a
+/// silent OK -- the same rule parse_status applies to a trailer
+/// block without grpc-status. A frame after the trailer (a
 /// second status, or data smuggled past a hop that stops reading at
 /// the trailer) is an error, as is a second trailer. Batch count and
 /// total-payload caps match decode_frames.
@@ -435,7 +456,11 @@ pub fn decode_grpc_web_frames(data: [u8],
     let out = Vec.new<GrpcWebFrame>()
     loop (pos: u64 = 0, total: u64 = 0, seen_trailer: bool = false) {
         if pos >= data.len() {
-            break .Ok(out.clone())
+            if seen_trailer {
+                break .Ok(out.clone())
+            } else {
+                break .Err("gRPC-Web body has no trailer frame; the stream is truncated or status-less")
+            }
         } else if seen_trailer {
             break .Err("gRPC-Web frame after the trailer frame; the trailer must be last")
         } else if out.len() >= DEFAULT_MAX_FRAMES_PER_BATCH {
@@ -600,6 +625,27 @@ pub fn GrpcWebFrameDecoder.bytes_seen(d: GrpcWebFrameDecoder) -> u64 {
 pub fn GrpcWebFrameDecoder.close(move d: GrpcWebFrameDecoder) {
     let GrpcWebFrameDecoder { budget, .. } = move d
     budget.close()
+}
+
+/// End of stream: Ok only when the trailer frame was delivered,
+/// nothing is buffered, and the decoder never poisoned. A stream
+/// that ends after data frames but before the trailer carries no
+/// status and must not read as a clean OK. Consumes the decoder.
+pub fn GrpcWebFrameDecoder.finish(move d: GrpcWebFrameDecoder)
+        -> Result<(), str> {
+    let poisoned = d.poisoned
+    let buffered = d.buffered()
+    let seen_trailer = d.seen_trailer
+    d.close()
+    if poisoned {
+        .Err("gRPC-Web frame decoder is poisoned by an earlier malformed frame; the stream did not end cleanly")
+    } else if buffered > 0 {
+        .Err("gRPC-Web stream ended with ${buffered} buffered bytes (truncated or undrained frame); the stream did not end cleanly")
+    } else if !seen_trailer {
+        .Err("gRPC-Web stream ended without a trailer frame; no status was delivered")
+    } else {
+        .Ok(())
+    }
 }
 
 pub fn GrpcWebFrameDecoder.push(mut d: GrpcWebFrameDecoder,
@@ -1006,6 +1052,12 @@ pub fn grpc_message_encode(message: str) -> str {
 }
 
 pub fn grpc_message_decode(encoded: str) -> Result<str, str> {
+    if encoded.len() > MAX_METADATA_VALUE_BYTES {
+        // The cap parse_status and validate_metadata_pairs apply,
+        // applied here too: a standalone decode of an unbounded
+        // value is an allocation a peer controls (API4).
+        .Err("grpc-message exceeds the limit of ${MAX_METADATA_VALUE_BYTES} bytes")
+    } else
     // A literal edge space is trimmed by HTTP hops, so it must arrive
     // as %20 (what grpc_message_encode emits); accepting it raw made
     // parse_status disagree with validate_metadata_pairs, which
@@ -1072,6 +1124,12 @@ pub fn status_trailers(status: GrpcStatus) -> Vec<(str, str)> {
 /// silently truncated -- a truncated error message is a different
 /// error.
 pub fn status_trailers_checked(status: GrpcStatus) -> Result<Vec<(str, str)>, str> {
+    if status.message.len() > MAX_METADATA_VALUE_BYTES {
+        // Percent-encoding never shrinks, so an over-cap raw message
+        // is refused before encoding it (the checked gate must not
+        // allocate a 3x expansion of an unbounded message first).
+        .Err("grpc-message exceeds the limit of ${MAX_METADATA_VALUE_BYTES} bytes once percent-encoded")
+    } else {
     let has_nul = loop (i: u64 = 0) {
         if i >= status.message.len() { break false }
         else if status.message.byte(i) == 0 { break true }
@@ -1083,6 +1141,7 @@ pub fn status_trailers_checked(status: GrpcStatus) -> Result<Vec<(str, str)>, st
         .Err("grpc-message exceeds the limit of ${MAX_METADATA_VALUE_BYTES} bytes once percent-encoded")
     } else {
         .Ok(status_trailers(status))
+    }
     }
 }
 
@@ -1155,7 +1214,37 @@ pub fn header_value_unique(pairs: Vec<(str, str)>, name: str) -> Result<Option<s
 /// into a local parse failure and lose the message, while UNKNOWN
 /// can never be mistaken for OK. Non-canonical forms ("00", "+5",
 /// " 5", three digits) remain errors.
+// grpc-status-details-bin is part of the status: exactly the
+// canonical "-bin" spelling, at most once, strict base64 within the
+// value cap. A plain/variant/duplicate/garbage details pair is a
+// second status payload a hop may decode differently; parse_status
+// must not wave it through just because code+message parsed.
+fn validate_status_details_pairs(pairs: Vec<(str, str)>)
+        -> Result<(), str> {
+    loop (i: u64 = 0, seen: u64 = 0) {
+        if i >= pairs.len() {
+            break .Ok(())
+        } else if metadata_key_family(pairs[i].0) != "grpc-status-details" {
+            continue(i + 1, seen)
+        } else if ascii_lower(pairs[i].0) != "grpc-status-details-bin" {
+            break .Err("non-canonical grpc-status-details variant in trailer block; refusing to pick one")
+        } else if seen > 0 {
+            break .Err("duplicate grpc-status-details-bin in trailer block; refusing to pick one")
+        } else if pairs[i].1.len() > MAX_METADATA_VALUE_BYTES {
+            break .Err("grpc-status-details-bin exceeds the limit of ${MAX_METADATA_VALUE_BYTES} bytes")
+        } else {
+            match base64_decode(pairs[i].1) {
+                .Ok(_) => continue(i + 1, seen + 1),
+                .Err(_) => break .Err("grpc-status-details-bin is not strict base64"),
+            }
+        }
+    }
+}
+
 pub fn parse_status(pairs: Vec<(str, str)>) -> Result<GrpcStatus, str> {
+    match validate_status_details_pairs(pairs.clone()) {
+        .Err(m) => .Err(m.clone()),
+        .Ok(_) =>
     if has_noncanonical_sensitive_variant(pairs, "grpc-status")
             || has_noncanonical_sensitive_variant(pairs, "grpc-message") {
         // "grpc_status: 0" / "grpc-status-bin: MA==" next to a real
@@ -1201,6 +1290,7 @@ pub fn parse_status(pairs: Vec<(str, str)>) -> Result<GrpcStatus, str> {
             }
         },
     } }
+    }
 }
 
 /// True when a header block already carries grpc-status, which is how a
@@ -1460,7 +1550,10 @@ pub fn encode_grpc_web_status_trailer_frame(status: GrpcStatus,
 // is a routing and authz mismatch. The only parameter tolerated is
 // charset=utf-8, which some stacks append.
 fn content_type_base(value: str) -> str {
-    let v = ascii_lower(value.trim())
+    // No trimming: an edge space/tab is a value the metadata gate
+    // refuses, so this gate must refuse it too rather than accept a
+    // content type a trimming hop reads differently.
+    let v = ascii_lower(value)
     if v.ends_with(";charset=utf-8") {
         v[0..v.len() - 14].clone()
     } else if v.ends_with("; charset=utf-8") {
@@ -2095,6 +2188,39 @@ fn transport_metadata_family(family: str) -> bool {
         || family == "origin" || family == "referer"
         || family == "www-authenticate"
         || family == "proxy-authenticate"
+        // HTTP/2 pseudo-headers are the transport's request line:
+        // user metadata carrying :method/:path/:scheme/:authority/
+        // :status is request smuggling for any hop that merges
+        // metadata into the header block.
+        || family == ":method" || family == ":path"
+        || family == ":scheme" || family == ":authority"
+        || family == ":status"
+        // Residual proxy-trust spellings of the same client-IP/host
+        // spoof as x-forwarded-*/x-real-ip (bare x-forwarded, the
+        // CDN/client-ip headers, original-host), plus the
+        // transport's own accept/via and the referrer misspelling.
+        || family == "x-forwarded" || family == "cf-connecting-ip"
+        || family == "true-client-ip" || family == "x-client-ip"
+        || family == "x-cluster-client-ip"
+        || family == "fastly-client-ip" || family == "x-original-host"
+        || family == "x-host" || family == "referrer"
+        || family == "accept" || family == "via"
+        // Envoy-internal metadata (original path, peer metadata,
+        // retry policy) is set by the mesh hop, never the caller.
+        || family.starts_with("x-envoy-")
+        // Response/security headers: in user metadata or a trailer
+        // frame a gateway merges into HTTP headers, these widen
+        // CORS, redirect, or weaken the browser security posture.
+        || family.starts_with("access-control-")
+        || family == "cache-control" || family == "location"
+        || family == "content-security-policy"
+        || family == "strict-transport-security"
+        || family == "x-frame-options"
+        || family == "x-content-type-options"
+        || family == "referrer-policy" || family == "permissions-policy"
+        || family == "cross-origin-opener-policy"
+        || family == "cross-origin-embedder-policy"
+        || family == "cross-origin-resource-policy"
 }
 
 fn sensitive_metadata_family(family: str) -> bool {
@@ -2102,6 +2228,13 @@ fn sensitive_metadata_family(family: str) -> bool {
         || family == "api-key" || family == "x-auth-token"
         || transport_metadata_family(family)
         || family.starts_with("grpc-")
+        // Trace context is legitimately propagated once by callers,
+        // so it is not transport-owned -- but two traceparents (or a
+        // variant spelling) is two trace identities for whichever
+        // hop picks one, so duplicates are refused like credentials.
+        || family == "traceparent" || family == "tracestate"
+        || family == "x-amzn-trace-id"
+        || family.starts_with("x-b3-")
 }
 
 /// True when a key names a transport-owned header (including any
@@ -2716,6 +2849,70 @@ pub fn check_frame_compression_from_metadata(compressed: bool,
                 } else {
                     check_frame_compression(compressed, .Some(value),
                         accepted)
+                }
+            },
+        }
+    }
+}
+
+/// Content-Type straight from inbound metadata, for callers who
+/// would otherwise extract it with a first-wins header lookup: a
+/// missing, duplicate, variant-spelled (content_type,
+/// content-type-bin), metadata-invalid, or non-gRPC content type is
+/// UNIMPLEMENTED, never picked between or trimmed into shape -- a
+/// proxy routing on one value while this side parses another is a
+/// framing/authz differential. grpc_web selects the gRPC-Web
+/// allowlist instead of the native one; the two never substitute.
+pub fn check_content_type_from_metadata(pairs: Vec<(str, str)>,
+        grpc_web: bool) -> Result<(), GrpcStatus> {
+    let refused = GrpcStatus.new(.Unimplemented,
+        "missing, duplicate, or non-gRPC content-type; refusing to dispatch")
+    if has_noncanonical_sensitive_variant(pairs, "content-type") {
+        .Err(refused)
+    } else {
+        match header_value_unique(pairs, "content-type") {
+            .Err(_) => .Err(refused),
+            .Ok(.None) => .Err(refused),
+            .Ok(.Some(value)) => {
+                let allowed = if grpc_web {
+                    is_grpc_web_content_type(value)
+                } else {
+                    is_grpc_content_type(value)
+                }
+                if value.len() > MAX_METADATA_VALUE_BYTES
+                        || !metadata_value_str_ok(value) || !allowed {
+                    .Err(refused)
+                } else {
+                    .Ok(())
+                }
+            },
+        }
+    }
+}
+
+/// The te header straight from inbound metadata: absent is fine
+/// (some stacks omit it), but when present it must be exactly one
+/// canonical "trailers" value. A duplicate, variant spelling, or a
+/// value like "gzip"/"trailers, deflate" is UNIMPLEMENTED -- te is
+/// how the transport knows trailers may follow, and a hop reading
+/// a different te frames the response differently.
+pub fn check_te_from_metadata(pairs: Vec<(str, str)>)
+        -> Result<(), GrpcStatus> {
+    let refused = GrpcStatus.new(.Unimplemented,
+        "duplicate or non-trailers te header; refusing to dispatch")
+    if has_noncanonical_sensitive_variant(pairs, "te") {
+        .Err(refused)
+    } else {
+        match header_value_unique(pairs, "te") {
+            .Err(_) => .Err(refused),
+            .Ok(.None) => .Ok(()),
+            .Ok(.Some(value)) => {
+                if value.len() > MAX_METADATA_VALUE_BYTES
+                        || !metadata_value_str_ok(value)
+                        || ascii_lower(value) != "trailers" {
+                    .Err(refused)
+                } else {
+                    .Ok(())
                 }
             },
         }
@@ -3365,7 +3562,9 @@ pub fn FlowControlWindow.split_fair(mut w: FlowControlWindow,
 }
 
 pub fn is_loopback_host(host: str) -> bool {
-    let h = ascii_lower(host.trim())
+    // No trimming: " localhost " is not a host a transport would
+    // dial as loopback, so it must not waive TLS here either.
+    let h = ascii_lower(host)
     h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "[::1]"
 }
 

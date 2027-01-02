@@ -23,10 +23,20 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   (`caps: []` unchanged). Interop was verified in-process against
   the Python `h2`/`hpack` stack in both directions (client and
   server), and HPACK against the RFC 7541 Appendix C examples.
-  Test suite grows from 111 to 130.
-
+  Test suite grows from 111 to 135 (the five round-8 negative
+  tests restored below included).
 
 ### Security
+
+- Main integrated (v0.1.2, Blood 0.0.29 toolchain pin, NOTICE) and
+  the five round-8 negative tests restored verbatim with their
+  behaviour, which the hardening snapshot had dropped: residual
+  transport/trace metadata families, content-type and `te` gates
+  from metadata with no trimming, standalone `grpc-message` size
+  cap, `FrameDecoder.finish` / `GrpcWebFrameDecoder.finish` and
+  trailer-required gRPC-Web bodies, and `parse_status` validation
+  of `grpc-status-details-bin`. CI installer pin moves to the
+  Blood 0.0.29 tarball (SHA-256 verified).
 
 - Hardening (audit tickets BLOODSTACK-GRPC-01..06 + Rumi P2):
   `parse_proto` is bounded by source bytes (4 MiB) and token count
@@ -43,7 +53,7 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   refused at parse time, octal escapes above one byte are errors,
   and the streaming grpc-web-text decoder refuses non-ASCII chunks
   instead of slicing inside a multi-byte character. CI is pinned
-  (checkout by 40-char SHA, ubuntu-24.04, Blood 0.0.28 tarball
+  (checkout by 40-char SHA, ubuntu-24.04, Blood 0.0.29 tarball
   SHA-256 verified before extraction).
 
 - Audit fix: metadata-key lowercasing/family normalisation and
@@ -356,6 +366,18 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   library manifest, declared `caps: []` (smallest true set; see manifest),
   moved the example program to the `examples/` workspace member, and pinned
   the toolchain in `workspace.blood`.
+
+## [0.1.2] - 2027-01-01
+
+### Changed
+
+- Workspace toolchain pin moved from Blood 0.0.28 to Blood 0.0.29; package patch version bumped for the 0.0.29 retest. SHA256SUMS regenerated (workflow file excluded; it is landed separately).
+
+## [0.1.1] - 2027-01-01
+
+### Added
+
+- NOTICE file with copyright and license attribution, added after the v0.1.0 tag; patch release so the tagged tree carries it.
 
 ## [0.1.0] - 2026-12-31
 
